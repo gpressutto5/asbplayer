@@ -90,6 +90,13 @@ export const defaultSettings: AsbplayerSettings = {
     mediaFragmentTrimEnd: 200,
     mediaFragmentMaxClipLength: 10000,
     trimBlackBars: false,
+    fieldGroupingEnabled: false,
+    fieldGroupingAutoMerge: false,
+    fieldGroupingOrder: 'front',
+    fieldGroupingDeleteDuplicate: true,
+    // Kiku's standard grouped fields that asbplayer does not fill itself. They must still be grouped on the
+    // existing note, otherwise Kiku shows their ungrouped content as a separate context.
+    fieldGroupingAdditionalFields: ['SentenceTranslation', 'MiscInfo'],
     surroundingSubtitlesCountRadius: 2,
     surroundingSubtitlesTimeRadius: 10000,
     autoPausePreference: AutoPausePreference.atEnd,

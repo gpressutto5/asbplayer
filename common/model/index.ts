@@ -1,4 +1,5 @@
 import type { EmbeddedSubtitleDescriptor } from '@project/common/embedded-subtitles/subtitle-source';
+import type { FieldGroupingCandidate } from '@project/common/integrations/anki/field-grouping';
 import type { AnkiSettings, TokenState, TokenStatus } from '@project/common/settings';
 import type { GenericParseType, OnlineSubtitleSourceConfig } from '@project/common/global-state';
 import type { TokenStatusInfo } from '@project/common/dictionary-db';
@@ -210,6 +211,16 @@ export interface AnkiUiState extends CardTextFieldValues {
 export interface AnkiUiInitialState extends AnkiUiState {
     readonly type: 'initial';
     readonly cardSelectOpen?: boolean;
+}
+
+// State for showing only the duplicate card grouping decision dialog, for a note that is about to be updated
+export interface AnkiUiFieldGroupingState {
+    readonly type: 'fieldGrouping';
+    readonly settings: AnkiDialogSettings;
+    readonly card: CardModel;
+    readonly noteId: number;
+    readonly word: string;
+    readonly candidates: FieldGroupingCandidate[];
 }
 
 export interface AnkiUiResumeState extends AnkiUiState {

@@ -24,6 +24,7 @@ import type {
     AnkiFieldUiModel,
     AsbplayerSettings,
     CustomAnkiFieldSettings,
+    FieldGroupingOrder,
 } from '@project/common/settings';
 import { sortedAnkiFieldModels } from '@project/common/settings';
 import type { CardModel } from '@project/common/model';
@@ -31,6 +32,12 @@ import { Direction, TutorialStep } from '@project/common/ui/components/settings-
 import { Anki, exportCard } from '@project/common/integrations/anki';
 import Stack from '@mui/material/Stack';
 import SwitchLabelWithHoverEffect from '@project/common/ui/components/SwitchLabelWithHoverEffect';
+import LabelWithHoverEffect from '@project/common/ui/components/LabelWithHoverEffect';
+import SettingsSection from '@project/common/ui/components/SettingsSection';
+import FormControl from '@mui/material/FormControl';
+import FormLabel from '@mui/material/FormLabel';
+import Radio from '@mui/material/Radio';
+import RadioGroup from '@mui/material/RadioGroup';
 
 const defaultDeckName = 'Sentences';
 const maskApiToken = (apiToken: string) => '•'.repeat(Array.from(apiToken).length);
@@ -194,6 +201,11 @@ const AnkiSettingsTab: React.FC<Props> = ({
         customAnkiFields,
         customAnkiFieldSettings,
         tags,
+        fieldGroupingEnabled,
+        fieldGroupingAutoMerge,
+        fieldGroupingOrder,
+        fieldGroupingDeleteDuplicate,
+        fieldGroupingAdditionalFields,
     } = settings;
 
     const requestAnkiConnect = useCallback(async () => {
@@ -684,6 +696,83 @@ const AnkiSettingsTab: React.FC<Props> = ({
                 items={tags}
                 onItemsChange={(tags) => onSettingChanged('tags', tags)}
             />
+            <SettingsSection>{t('settings.fieldGrouping')}</SettingsSection>
+            <SwitchLabelWithHoverEffect
+                control={
+                    <Switch
+                        checked={fieldGroupingEnabled}
+                        onChange={(event) => onSettingChanged('fieldGroupingEnabled', event.target.checked)}
+                    />
+                }
+                label={t('settings.fieldGroupingEnabled')}
+                labelPlacement="start"
+            />
+            <FormHelperText>
+                <Trans
+                    i18nKey="settings.fieldGroupingEnabledHelperText"
+                    components={[
+                        <Link key={0} href="https://kiku.youyoumu.my.id/field-grouping.html" target="_blank" />,
+                    ]}
+                />
+            </FormHelperText>
+            {fieldGroupingEnabled && (
+                <>
+                    <SwitchLabelWithHoverEffect
+                        control={
+                            <Switch
+                                checked={fieldGroupingAutoMerge}
+                                onChange={(event) => onSettingChanged('fieldGroupingAutoMerge', event.target.checked)}
+                            />
+                        }
+                        label={t('settings.fieldGroupingAutoMerge')}
+                        labelPlacement="start"
+                    />
+                    <FormHelperText>{t('settings.fieldGroupingAutoMergeHelperText')}</FormHelperText>
+                    <SwitchLabelWithHoverEffect
+                        control={
+                            <Switch
+                                checked={fieldGroupingDeleteDuplicate}
+                                onChange={(event) =>
+                                    onSettingChanged('fieldGroupingDeleteDuplicate', event.target.checked)
+                                }
+                            />
+                        }
+                        label={t('settings.fieldGroupingDeleteDuplicate')}
+                        labelPlacement="start"
+                    />
+                    <FormHelperText>{t('settings.fieldGroupingDeleteDuplicateHelperText')}</FormHelperText>
+                    <FormControl>
+                        <FormLabel component="legend">{t('settings.fieldGroupingOrder')}</FormLabel>
+                        <RadioGroup
+                            row
+                            value={fieldGroupingOrder}
+                            onChange={(event) =>
+                                onSettingChanged('fieldGroupingOrder', event.target.value as FieldGroupingOrder)
+                            }
+                        >
+                            <LabelWithHoverEffect
+                                control={<Radio />}
+                                value="front"
+                                label={t('settings.fieldGroupingOrderFront')}
+                            />
+                            <LabelWithHoverEffect
+                                control={<Radio />}
+                                value="back"
+                                label={t('settings.fieldGroupingOrderBack')}
+                            />
+                        </RadioGroup>
+                    </FormControl>
+                    <ListField
+                        textFieldComponent={SettingsTextField}
+                        label={t('settings.fieldGroupingAdditionalFields')}
+                        fullWidth
+                        color="primary"
+                        items={fieldGroupingAdditionalFields}
+                        onItemsChange={(fields) => onSettingChanged('fieldGroupingAdditionalFields', fields)}
+                    />
+                    <FormHelperText>{t('settings.fieldGroupingAdditionalFieldsHelperText')}</FormHelperText>
+                </>
+            )}
             {testCard && (
                 <TutorialBubble
                     placement="top"

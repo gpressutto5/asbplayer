@@ -106,6 +106,21 @@ class SettingsAccessor {
     get trimBlackBars() {
         return this.settings.trimBlackBars;
     }
+    get fieldGroupingEnabled() {
+        return this.settings.fieldGroupingEnabled;
+    }
+    get fieldGroupingAutoMerge() {
+        return this.settings.fieldGroupingAutoMerge;
+    }
+    get fieldGroupingOrder() {
+        return this.settings.fieldGroupingOrder;
+    }
+    get fieldGroupingDeleteDuplicate() {
+        return this.settings.fieldGroupingDeleteDuplicate;
+    }
+    get fieldGroupingAdditionalFields() {
+        return this.settings.fieldGroupingAdditionalFields;
+    }
     get surroundingSubtitlesCountRadius() {
         return this.settings.surroundingSubtitlesCountRadius;
     }

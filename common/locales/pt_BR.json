@@ -116,6 +116,15 @@
         "title": "Select cards to update",
         "noResults": "No cards found."
     },
+    "fieldGroupingDialog": {
+        "title": "Duplicate word found",
+        "description": "Found {{count}} existing note(s) with word \"{{word}}\". Merge the new context into one of them?",
+        "selectTarget": "Merge into",
+        "noteId": "Note {{noteId}}",
+        "noSentence": "(no sentence)",
+        "merge": "Merge",
+        "keepSeparate": "Keep as separate note"
+    },
     "bar": {
         "donate": "Doar",
         "help": "Ajuda",
@@ -348,6 +357,8 @@
         "enabledCondensedPlayback": "Reprodução condensada: On",
         "enabledFastForwardPlayback": "Reprodução de avanço rápido: On",
         "exportedCard": "Card exportado: {{result}}",
+        "mergedCard": "Merged into existing card: {{result}}",
+        "mergedDuplicateCard": "Merged duplicate into existing card: {{result}}",
         "cardNotExported": "Card not exported: {{reason}}",
         "bulkExporting": "Exportando legendas em lote: {{current}}/{{total}}",
         "bulkExport": {
@@ -481,6 +492,18 @@
         "mediaFragmentTrimEnd": "Clip trim end",
         "mediaFragmentTrimStart": "Clip trim start",
         "trimBlackBars": "Trim black bars from screenshots",
+        "fieldGrouping": "Duplicate Card Grouping",
+        "fieldGroupingEnabled": "Merge duplicate words into existing cards (Kiku field grouping)",
+        "fieldGroupingEnabledHelperText": "When exporting a word that already exists in a note of the same note type, offer to merge the new sentence, audio, image, and other fields into that note using <0>Kiku-compatible field grouping</0> (data-group-id markup) instead of creating a duplicate note.",
+        "fieldGroupingAutoMerge": "Merge automatically",
+        "fieldGroupingAutoMergeHelperText": "Merge into the oldest matching note without asking.",
+        "fieldGroupingDeleteDuplicate": "Delete duplicate after merging",
+        "fieldGroupingDeleteDuplicateHelperText": "When a note created by another tool (e.g. a dictionary extension) is merged into an older note, delete the newly created duplicate afterwards.",
+        "fieldGroupingOrder": "New context position",
+        "fieldGroupingOrderFront": "Front",
+        "fieldGroupingOrderBack": "Back",
+        "fieldGroupingAdditionalFields": "Additional grouped fields",
+        "fieldGroupingAdditionalFieldsHelperText": "Fields on the existing note that asbplayer does not fill but that Kiku displays per context (e.g. SentenceTranslation, MiscInfo). They are grouped too so that they stay aligned with the merged context instead of appearing as a separate one. SentenceFurigana is always grouped; a context without furigana gets its plain sentence there so that Kiku still shows a sentence for it.",
         "mining": "Mineração",
         "miningHistoryStorageLimit": "Limite de armazenamento do histórico de mineração",
         "clickToMineDefaultAction": "Ação padrão do botão de mineração",

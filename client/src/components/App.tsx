@@ -41,7 +41,9 @@ import type { ForceCaptureKind } from '@project/common/external-commands/command
 import { createTheme } from '@project/common/ui/theme';
 import type { AsbplayerSettings, DictionaryTrack, Profile, SettingsProvider } from '@project/common/settings';
 import { AudioClip, audioModelFromCard, Mp3Encoder } from '@project/common/audio-clip';
-import type { ExportParams } from '@project/common/integrations/anki';
+import type { ExportParams, FieldGrouping, FieldGroupingCandidate } from '@project/common/integrations/anki';
+import { resolveAutomaticFieldGrouping, resolveAutomaticFieldGroupingForNote } from '@project/common/integrations/anki';
+import FieldGroupingDialog from '@project/common/ui/components/FieldGroupingDialog';
 import { SubtitleReader } from '@project/common/subtitle-reader';
 import { v4 as uuidv4 } from 'uuid';
 import Alert from '@project/common/app/ui/components/Alert';
@@ -548,9 +550,17 @@ function App({
                 const result = await anki.export(params);
 
                 if (params.mode !== 'gui') {
-                    if (params.mode === 'default') {
+                    if (params.mode === 'default' && params.fieldGrouping !== undefined) {
+                        setAlertSeverity('success');
+                        setAlert(t('info.mergedCard', { result }));
+                        setAlertOpen(true);
+                    } else if (params.mode === 'default') {
                         setAlertSeverity('success');
                         setAlert(t('info.exportedCard', { result }));
+                        setAlertOpen(true);
+                    } else if (params.fieldGrouping !== undefined) {
+                        setAlertSeverity('success');
+                        setAlert(t('info.mergedDuplicateCard', { result }));
                         setAlertOpen(true);
                     } else if (params.mode === 'updateLast') {
                         setAlertSeverity('success');
@@ -659,6 +669,55 @@ function App({
                     break;
                 case PostMineAction.exportCard:
                 case PostMineAction.updateLastCard: {
+                    // Duplicate card grouping: decide whether to merge into an existing note before exporting
+                    let fieldGrouping: FieldGrouping | undefined;
+                    // For "update last card", the note being updated once duplicates have been looked up
+                    let updateNoteId: number | undefined;
+                    let askAboutDuplicates: { word: string; candidates: FieldGroupingCandidate[] } | undefined;
+
+                    if (settingsRef.current.fieldGroupingEnabled) {
+                        try {
+                            if (postMineAction === PostMineAction.exportCard) {
+                                if (newCard.word) {
+                                    if (settingsRef.current.fieldGroupingAutoMerge) {
+                                        fieldGrouping = await resolveAutomaticFieldGrouping(
+                                            anki,
+                                            settingsRef.current,
+                                            newCard.word
+                                        );
+                                    } else if ((await anki.findFieldGroupingCandidates(newCard.word)).length > 0) {
+                                        // Let the user decide how to handle the duplicate from the Anki dialog
+                                        handleAnkiDialogRequest(newCard);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                // The note being updated was typically just created by a dictionary
+                                // extension, so duplicates are looked up from the note's own word field
+                                updateNoteId = await anki.findLastCreatedNoteId();
+
+                                if (updateNoteId !== undefined) {
+                                    if (settingsRef.current.fieldGroupingAutoMerge) {
+                                        fieldGrouping = await resolveAutomaticFieldGroupingForNote(
+                                            anki,
+                                            settingsRef.current,
+                                            updateNoteId
+                                        );
+                                    } else {
+                                        const { word, candidates } =
+                                            await anki.findFieldGroupingCandidatesForNote(updateNoteId);
+
+                                        if (candidates.length > 0) {
+                                            askAboutDuplicates = { word, candidates };
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (e) {
+                            asbError('anki/connect', 'Failed to search for duplicate notes', e);
+                        }
+                    }
+
                     miningContext.started();
                     let audioClip = AudioClip.fromCard(
                         newCard,
@@ -671,8 +730,7 @@ function App({
                         audioClip = audioClip.toMp3(() => new mp3WorkerFactory());
                     }
 
-                    setExportingCards((cards) => [...cards, newCard]);
-                    void handleAnkiDialogProceed({
+                    const params: ExportParams = {
                         text: extractText(card.subtitle, card.surroundingSubtitles),
                         track1: extractText(card.subtitle, card.surroundingSubtitles, 0),
                         track2: extractText(card.subtitle, card.surroundingSubtitles, 1),
@@ -694,8 +752,28 @@ function App({
                         url: '',
                         customFieldValues: newCard.customFieldValues ?? {},
                         tags: settingsRef.current.tags,
-                        mode: postMineAction === PostMineAction.updateLastCard ? 'updateLast' : 'default',
-                    }).finally(() => setExportingCards((cards) => cards.filter((card) => card !== newCard)));
+                        mode:
+                            postMineAction === PostMineAction.updateLastCard
+                                ? updateNoteId === undefined
+                                    ? 'updateLast'
+                                    : 'updateSpecific'
+                                : 'default',
+                        noteId: updateNoteId,
+                        fieldGrouping,
+                    };
+
+                    // Keep the card's media alive until its export finishes, including while waiting for
+                    // the user's duplicate grouping decision
+                    setExportingCards((cards) => [...cards, newCard]);
+
+                    if (askAboutDuplicates) {
+                        setFieldGroupingRequest({ params, card: newCard, ...askAboutDuplicates });
+                        break;
+                    }
+
+                    void handleAnkiDialogProceed(params).finally(() =>
+                        setExportingCards((cards) => cards.filter((card) => card !== newCard))
+                    );
                     break;
                 }
                 default:
@@ -710,8 +788,55 @@ function App({
             handleAnkiDialogProceed,
             handleAnkiDialogRequest,
             extension,
+            anki,
             t,
         ]
+    );
+
+    // Pending headless "update last card" export that is waiting for the user's duplicate grouping decision
+    const [fieldGroupingRequest, setFieldGroupingRequest] = useState<{
+        params: ExportParams;
+        card: CardModel;
+        word: string;
+        candidates: FieldGroupingCandidate[];
+    }>();
+
+    const proceedWithFieldGroupingRequest = useCallback(
+        (fieldGrouping: FieldGrouping | undefined) => {
+            if (!fieldGroupingRequest) {
+                return;
+            }
+
+            const { params, card: requestCard } = fieldGroupingRequest;
+            setFieldGroupingRequest(undefined);
+            void handleAnkiDialogProceed(fieldGrouping ? { ...params, fieldGrouping } : params).finally(() =>
+                setExportingCards((cards) => cards.filter((card) => card !== requestCard))
+            );
+        },
+        [fieldGroupingRequest, handleAnkiDialogProceed]
+    );
+
+    const handleFieldGroupingMerge = useCallback(
+        (fieldGrouping: FieldGrouping) => proceedWithFieldGroupingRequest(fieldGrouping),
+        [proceedWithFieldGroupingRequest]
+    );
+
+    const handleFieldGroupingKeepSeparate = useCallback(
+        () => proceedWithFieldGroupingRequest(undefined),
+        [proceedWithFieldGroupingRequest]
+    );
+
+    const fieldGroupingDialog = (
+        <FieldGroupingDialog
+            open={fieldGroupingRequest !== undefined}
+            word={fieldGroupingRequest?.word ?? ''}
+            candidates={fieldGroupingRequest?.candidates ?? []}
+            defaultOrder={settings.fieldGroupingOrder}
+            defaultDeleteDuplicate={settings.fieldGroupingDeleteDuplicate}
+            onMerge={handleFieldGroupingMerge}
+            onKeepSeparate={handleFieldGroupingKeepSeparate}
+            onClose={handleFieldGroupingKeepSeparate}
+        />
     );
 
     const handleOpenCopyHistory = useCallback(async () => {
@@ -1734,6 +1859,7 @@ function App({
                                     {...profilesContext}
                                 />
                             )}
+                            {fieldGroupingDialog}
                         </>
                     ) : (
                         <Paper square sx={{ height: '100dvh', display: 'flex', flexDirection: 'column' }}>
@@ -1786,6 +1912,7 @@ function App({
                                     {...profilesContext}
                                 />
                             )}
+                            {fieldGroupingDialog}
                             <SettingsDialog
                                 supportsDictionaryPlayback={supportsDictionaryPlayback}
                                 anki={anki}

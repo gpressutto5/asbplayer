@@ -1,4 +1,4 @@
-import { asbInfo } from '@project/common/util/log';
+import { asbError, asbInfo } from '@project/common/util/log';
 import {
     humanReadableTime,
     surroundingSubtitlesAroundInterval,
@@ -36,7 +36,8 @@ import ZoomInIcon from '@mui/icons-material/ZoomIn';
 import ZoomOutIcon from '@mui/icons-material/ZoomOut';
 import DoneIcon from '@mui/icons-material/Done';
 import ListField from '@project/common/ui/components/ListField';
-import type { Anki, ExportParams } from '@project/common/integrations/anki';
+import type { Anki, ExportParams, FieldGrouping, FieldGroupingCandidate } from '@project/common/integrations/anki';
+import FieldGroupingDialog from '@project/common/ui/components/FieldGroupingDialog';
 import { isFirefox, isMacOs } from '@project/common/environment';
 import SentenceField from '@project/common/ui/components/SentenceField';
 import DefinitionField from '@project/common/ui/components/DefinitionField';
@@ -288,7 +289,7 @@ const AnkiDialog = ({
     const { t } = useTranslation();
 
     const buildExportParams = useCallback(
-        (mode: AnkiExportMode, noteId?: number): ExportParams => ({
+        (mode: AnkiExportMode, noteId?: number, fieldGrouping?: FieldGrouping): ExportParams => ({
             text,
             track1,
             track2,
@@ -303,6 +304,7 @@ const AnkiDialog = ({
             tags,
             mode,
             noteId,
+            fieldGrouping,
         }),
         [text, track1, track2, track3, definition, audioClip, image, word, source, url, customFieldValues, tags]
     );
@@ -799,16 +801,135 @@ const AnkiDialog = ({
         [buildExportParams, onProceed]
     );
 
+    // Duplicate card grouping (Kiku field grouping): before creating or updating a note, look for
+    // existing notes with the same word and let the user merge the new context into one of them.
+    interface FieldGroupingRequest {
+        mode: AnkiExportMode;
+        // The existing note being updated, when mode is an update mode
+        noteId?: number;
+        word: string;
+        candidates: FieldGroupingCandidate[];
+    }
+    const [fieldGroupingRequest, setFieldGroupingRequest] = useState<FieldGroupingRequest>();
+    const [resolvingFieldGrouping, setResolvingFieldGrouping] = useState<boolean>(false);
+
+    useEffect(() => {
+        if (!open) {
+            setFieldGroupingRequest(undefined);
+            setResolvingFieldGrouping(false);
+        }
+    }, [open]);
+
+    const proceedWithFieldGroupingCheck = useCallback(
+        async (mode: 'default' | 'updateLast' | 'updateSpecific', noteId?: number) => {
+            if (!settings.fieldGroupingEnabled) {
+                void handleProceed(mode, noteId === undefined ? undefined : [noteId]);
+                return;
+            }
+
+            setResolvingFieldGrouping(true);
+            let candidates: FieldGroupingCandidate[] = [];
+            let duplicateWord = word;
+            let sourceNoteId = noteId;
+
+            try {
+                if (mode === 'default') {
+                    candidates = word.trim() ? await anki.findFieldGroupingCandidates(word) : [];
+                } else {
+                    // Duplicates of the note being updated are older notes with the note's own word
+                    sourceNoteId = sourceNoteId ?? (await anki.findLastCreatedNoteId());
+
+                    if (sourceNoteId !== undefined) {
+                        const result = await anki.findFieldGroupingCandidatesForNote(sourceNoteId);
+                        candidates = result.candidates;
+                        duplicateWord = result.word;
+                    }
+                }
+            } catch (e) {
+                asbError('anki/ui', 'Failed to search for duplicate notes', e);
+            } finally {
+                setResolvingFieldGrouping(false);
+            }
+
+            if (candidates.length === 0) {
+                void handleProceed(mode, noteId === undefined ? undefined : [noteId]);
+                return;
+            }
+
+            if (settings.fieldGroupingAutoMerge) {
+                void onProceed(
+                    buildExportParams(mode, mode === 'default' ? undefined : sourceNoteId, {
+                        targetNoteId: candidates[0].noteId,
+                        order: settings.fieldGroupingOrder,
+                        deleteDuplicate: mode === 'default' ? undefined : settings.fieldGroupingDeleteDuplicate,
+                    })
+                );
+                return;
+            }
+
+            setFieldGroupingRequest({
+                mode,
+                noteId: mode === 'default' ? undefined : sourceNoteId,
+                word: duplicateWord,
+                candidates,
+            });
+        },
+        [
+            anki,
+            word,
+            settings.fieldGroupingEnabled,
+            settings.fieldGroupingAutoMerge,
+            settings.fieldGroupingOrder,
+            settings.fieldGroupingDeleteDuplicate,
+            handleProceed,
+            onProceed,
+            buildExportParams,
+        ]
+    );
+
     const handleOpenInAnki = useCallback(() => handleProceed('gui'), [handleProceed]);
-    const handleUpdateLastCard = useCallback(() => handleProceed('updateLast'), [handleProceed]);
+    const handleUpdateLastCard = useCallback(
+        () => proceedWithFieldGroupingCheck('updateLast'),
+        [proceedWithFieldGroupingCheck]
+    );
     const handleUpdateSelectedCards = useCallback(
         async (noteIds: number[]) => {
-            await handleProceed('updateSpecific', noteIds);
+            if (noteIds.length === 1) {
+                await proceedWithFieldGroupingCheck('updateSpecific', noteIds[0]);
+            } else {
+                await handleProceed('updateSpecific', noteIds);
+            }
+
             setCardSelectDialogOpen(false);
         },
-        [handleProceed]
+        [handleProceed, proceedWithFieldGroupingCheck]
     );
-    const handleExport = useCallback(() => handleProceed('default'), [handleProceed]);
+    const handleExport = useCallback(() => proceedWithFieldGroupingCheck('default'), [proceedWithFieldGroupingCheck]);
+
+    const handleFieldGroupingMerge = useCallback(
+        async (fieldGrouping: FieldGrouping) => {
+            if (!fieldGroupingRequest) {
+                return;
+            }
+
+            // When updating "last card", the note ID was resolved above, so update that specific note
+            const mode = fieldGroupingRequest.mode === 'default' ? 'default' : 'updateSpecific';
+            await onProceed(buildExportParams(mode, fieldGroupingRequest.noteId, fieldGrouping));
+            setFieldGroupingRequest(undefined);
+        },
+        [onProceed, buildExportParams, fieldGroupingRequest]
+    );
+
+    const handleFieldGroupingKeepSeparate = useCallback(async () => {
+        if (!fieldGroupingRequest) {
+            return;
+        }
+
+        await onProceed(buildExportParams(fieldGroupingRequest.mode, fieldGroupingRequest.noteId));
+        setFieldGroupingRequest(undefined);
+    }, [onProceed, buildExportParams, fieldGroupingRequest]);
+
+    const handleFieldGroupingClose = useCallback(() => setFieldGroupingRequest(undefined), []);
 
     useEffect(() => {
         const listener = (e: KeyboardEvent) => {
@@ -1135,7 +1256,7 @@ const AnkiDialog = ({
                     </AnkiDialogButton>
                     <AnkiDialogButton
                         ref={updateLastButtonRef}
-                        disabled={disabled}
+                        disabled={disabled || resolvingFieldGrouping}
                         focusVisible={focusedAction === 'updateLast'}
                         onBlurVisible={handleActionBlur}
                         onClick={handleUpdateLastCard}
@@ -1144,7 +1265,7 @@ const AnkiDialog = ({
                     </AnkiDialogButton>
                     <AnkiDialogButton
                         ref={exportButtonRef}
-                        disabled={disabled}
+                        disabled={disabled || resolvingFieldGrouping}
                         focusVisible={focusedAction === 'default'}
                         onBlurVisible={handleActionBlur}
                         onClick={handleExport}
@@ -1171,6 +1292,19 @@ const AnkiDialog = ({
                 onSelect={setSelectedNoteIdsToUpdate}
                 onUpdate={handleUpdateSelectedCards}
                 onClose={() => setCardSelectDialogOpen(false)}
+            />
+            <FieldGroupingDialog
+                open={open && fieldGroupingRequest !== undefined}
+                disabled={disabled}
+                word={fieldGroupingRequest?.word ?? word}
+                candidates={fieldGroupingRequest?.candidates ?? []}
+                defaultOrder={settings.fieldGroupingOrder}
+                defaultDeleteDuplicate={
+                    fieldGroupingRequest?.mode === 'default' ? undefined : settings.fieldGroupingDeleteDuplicate
+                }
+                onMerge={handleFieldGroupingMerge}
+                onKeepSeparate={handleFieldGroupingKeepSeparate}
+                onClose={handleFieldGroupingClose}
             />
         </>
     );

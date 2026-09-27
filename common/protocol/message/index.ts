@@ -1,3 +1,4 @@
+import type { FieldGrouping, FieldGroupingCandidate } from '@project/common/integrations/anki/field-grouping';
 import type {
     SubtitleSourceUpdate,
     SubtitleSourceState,
@@ -292,6 +293,23 @@ export interface ScreenshotTakenMessage extends Message {
 export interface ShowAnkiUiMessage extends Message, CardModel {
     readonly command: 'show-anki-ui';
     readonly id: string;
+}
+
+// Asks the tab to show the duplicate card grouping decision dialog for a note that is about to be updated
+export interface ShowFieldGroupingUiMessage extends Message {
+    readonly command: 'show-field-grouping-ui';
+    readonly card: CardModel;
+    readonly noteId: number;
+    readonly word: string;
+    readonly candidates: FieldGroupingCandidate[];
+}
+
+// The user's decision from the duplicate card grouping dialog; fieldGrouping is undefined to keep the note separate
+export interface FieldGroupingDecisionMessage extends Message {
+    readonly command: 'field-grouping-decision';
+    readonly card: CardModel;
+    readonly noteId: number;
+    readonly fieldGrouping?: FieldGrouping;
 }
 
 export interface ShowCardSelectUiMessage extends Message, CardModel {

@@ -7,6 +7,18 @@ import { HttpFetcher } from '@project/common/fetcher';
 import { ankiSettingsFieldKeys, ankiSubtitleFieldKeys } from '@project/common/settings';
 import type { AnkiSettings, AnkiSettingsFieldKey } from '@project/common/settings';
 import sanitize from 'sanitize-filename';
+import type {
+    FieldGrouping,
+    FieldGroupingCandidate,
+    FieldGroupingMode,
+} from '@project/common/integrations/anki/field-grouping';
+import {
+    buildGroupedFields,
+    htmlToPlainText,
+    kikuSentenceFuriganaField,
+    mergedFieldGroupingTags,
+    normalizeFieldGroupingWord,
+} from '@project/common/integrations/anki/field-grouping';
 
 const ANKI_CARDS_INFO_BATCH_SIZE = 10;
 const ANKI_NOTES_INFO_BATCH_SIZE = 100;
@@ -176,6 +188,10 @@ export interface ExportParams {
     mode: AnkiExportMode;
     noteId?: number;
     ankiConnectUrl?: string;
+    // Kiku-compatible field grouping. With mode 'default', the card is merged into the target note
+    // instead of creating a new note. With 'updateLast'/'updateSpecific', the updated note is merged
+    // into the target note afterwards (and optionally deleted).
+    fieldGrouping?: FieldGrouping;
 }
 
 interface EncodedMedia {
@@ -194,7 +210,8 @@ export async function exportCard(
     ankiSettings: AnkiSettings,
     exportMode: AnkiExportMode = 'default',
     fetcher?: Fetcher,
-    noteId?: number
+    noteId?: number,
+    fieldGrouping?: FieldGrouping
 ): Promise<string> {
     const anki = new Anki(ankiSettings, fetcher);
     const source = sourceString(card.subtitleFileName, card.mediaTimestamp);
@@ -236,7 +253,54 @@ export async function exportCard(
         tags: ankiSettings.tags,
         mode: exportMode,
         noteId,
+        fieldGrouping,
     });
+}
+
+// Resolves the field grouping to apply when exporting without user interaction: if duplicate card
+// grouping is enabled with automatic merging and an exact duplicate exists, merge into the oldest one.
+export async function resolveAutomaticFieldGrouping(
+    anki: Anki,
+    ankiSettings: AnkiSettings,
+    word: string | undefined,
+    ankiConnectUrl?: string
+): Promise<FieldGrouping | undefined> {
+    if (!ankiSettings.fieldGroupingEnabled || !ankiSettings.fieldGroupingAutoMerge || !word) {
+        return undefined;
+    }
+
+    const candidates = await anki.findFieldGroupingCandidates(word, ankiConnectUrl);
+
+    if (candidates.length === 0) {
+        return undefined;
+    }
+
+    return { targetNoteId: candidates[0].noteId, order: ankiSettings.fieldGroupingOrder };
+}
+
+// Same as resolveAutomaticFieldGrouping, but for an existing note that is about to be updated:
+// duplicates are older notes with the same word as the note itself.
+export async function resolveAutomaticFieldGroupingForNote(
+    anki: Anki,
+    ankiSettings: AnkiSettings,
+    noteId: number | undefined,
+    ankiConnectUrl?: string
+): Promise<FieldGrouping | undefined> {
+    if (!ankiSettings.fieldGroupingEnabled || !ankiSettings.fieldGroupingAutoMerge || noteId === undefined) {
+        return undefined;
+    }
+
+    const { candidates } = await anki.findFieldGroupingCandidatesForNote(noteId, ankiConnectUrl);
+
+    if (candidates.length === 0) {
+        return undefined;
+    }
+
+    return {
+        targetNoteId: candidates[0].noteId,
+        order: ankiSettings.fieldGroupingOrder,
+        deleteDuplicate: ankiSettings.fieldGroupingDeleteDuplicate,
+    };
 }
 
 export interface CreateModelParams {
@@ -355,6 +419,94 @@ export class Anki {
             fields.map((field) => `"${field}:*${escapeAnkiQuery(word)}*"`).join(' OR '),
             ankiConnectUrl
         );
+    }
+
+    // Finds existing notes of the configured note type whose word field is an exact (normalized) match,
+    // oldest first. Anki's search is only used to generate candidates; equality is verified here.
+    // When olderThanNoteId is given, only notes created before that note are returned.
+    async findFieldGroupingCandidates(
+        word: string,
+        ankiConnectUrl?: string,
+        olderThanNoteId?: number
+    ): Promise<FieldGroupingCandidate[]> {
+        const wordField = this.settingsProvider.wordField;
+        const modelName = this.settingsProvider.noteType;
+        const normalizedWord = normalizeFieldGroupingWord(word);
+
+        if (!wordField || !modelName || !normalizedWord) {
+            return [];
+        }
+
+        const plainWord = htmlToPlainText(word).trim();
+        const query = `"note:${escapeAnkiDeckQuery(modelName)}" "${escapeAnkiQuery(wordField)}:${escapeAnkiQuery(plainWord)}"`;
+        const noteIds = await this.findNotes(query, ankiConnectUrl);
+
+        if (noteIds.length === 0) {
+            return [];
+        }
+
+        const notes = await this.notesInfo(noteIds, ankiConnectUrl);
+        const sentenceField = this.settingsProvider.sentenceField;
+        const candidates: FieldGroupingCandidate[] = [];
+
+        for (const note of notes) {
+            if (!note || !note.noteId || note.modelName !== modelName) {
+                continue;
+            }
+
+            if (olderThanNoteId !== undefined && note.noteId >= olderThanNoteId) {
+                continue;
+            }
+
+            const candidateWord = note.fields?.[wordField]?.value ?? '';
+
+            if (normalizeFieldGroupingWord(candidateWord) !== normalizedWord) {
+                continue;
+            }
+
+            const sentenceHtml = sentenceField ? (note.fields?.[sentenceField]?.value ?? '') : '';
+            candidates.push({
+                noteId: note.noteId,
+                modelName: note.modelName,
+                sentence: htmlToPlainText(sentenceHtml).trim(),
+                tags: [...(note.tags ?? [])],
+            });
+        }
+
+        return candidates.sort((a, b) => a.noteId - b.noteId);
+    }
+
+    // Finds older duplicates of an existing note (e.g. one just created by a dictionary extension)
+    // based on the note's own word field.
+    async findFieldGroupingCandidatesForNote(
+        noteId: number,
+        ankiConnectUrl?: string
+    ): Promise<{ word: string; candidates: FieldGroupingCandidate[] }> {
+        const wordField = this.settingsProvider.wordField;
+
+        if (!wordField) {
+            return { word: '', candidates: [] };
+        }
+
+        const [note] = await this.notesInfo([noteId], ankiConnectUrl);
+        const word = note?.fields?.[wordField]?.value ?? '';
+
+        if (!word) {
+            return { word: '', candidates: [] };
+        }
+
+        return { word, candidates: await this.findFieldGroupingCandidates(word, ankiConnectUrl, noteId) };
+    }
+
+    // The most recently created note, as used by the "update last card" action
+    async findLastCreatedNoteId(ankiConnectUrl?: string): Promise<number | undefined> {
+        const recentNotes = await this.findNotes('added:1', ankiConnectUrl);
+
+        if (recentNotes.length === 0) {
+            return undefined;
+        }
+
+        return Math.max(...recentNotes);
     }
 
     async findNotesWithWordGui(word: string, ankiConnectUrl?: string): Promise<number[]> {
@@ -519,6 +671,7 @@ export class Anki {
         mode,
         ankiConnectUrl,
         noteId,
+        fieldGrouping,
     }: ExportParams) {
         const subtitleTextByFieldKey: Record<(typeof ankiSubtitleFieldKeys)[number], string | undefined> = {
             sentenceField: text,
@@ -570,6 +723,8 @@ export class Anki {
         const updateMatchingMedia = updateLast && this.settingsProvider.updateLastCardForSameSubtitle;
         const updateMatchingSentences = updateLast && this.settingsProvider.updateLastCardSentenceForSameSubtitle;
         const updateMatchingNotes = updateMatchingMedia || updateMatchingSentences;
+        const mergeIntoExistingNote = mode === 'default' && fieldGrouping !== undefined;
+        const storeMediaFiles = gui || isUpdate || mergeIntoExistingNote;
 
         const recentNotes = updateLast
             ? await this.findNotes(updateMatchingNotes ? 'added:2' : 'added:1', ankiConnectUrl)
@@ -589,11 +744,11 @@ export class Anki {
         ]);
 
         if (encodedAudio) {
-            await this._attachAudio(params, fields, encodedAudio, gui || isUpdate, ankiConnectUrl);
+            await this._attachAudio(params, fields, encodedAudio, storeMediaFiles, ankiConnectUrl);
         }
 
         if (encodedImage && image) {
-            await this._attachMediaFragment(params, fields, encodedImage, image, gui || isUpdate, ankiConnectUrl);
+            await this._attachMediaFragment(params, fields, encodedImage, image, storeMediaFiles, ankiConnectUrl);
         }
 
         params.note['fields'] = fields;
@@ -608,7 +763,13 @@ export class Anki {
                     throw new Error('Could not find note to update');
                 }
 
-                const result = await this._updateNoteFields(lastNoteId, params, tags, ankiConnectUrl);
+                const result = await this._updateNoteFieldsAndMerge(
+                    lastNoteId,
+                    params,
+                    tags,
+                    fieldGrouping,
+                    ankiConnectUrl
+                );
 
                 if (updateMatchingNotes && text && this.settingsProvider.sentenceField) {
                     const mediaFields: Record<string, string> = {};
@@ -636,9 +797,13 @@ export class Anki {
                     throw new Error('noteId is required for updateSpecific mode');
                 }
 
-                return this._updateNoteFields(noteId, params, tags, ankiConnectUrl);
+                return this._updateNoteFieldsAndMerge(noteId, params, tags, fieldGrouping, ankiConnectUrl);
             }
             case 'default':
+                if (fieldGrouping !== undefined) {
+                    return this._mergeIntoNote(fieldGrouping, params, tags, ankiConnectUrl);
+                }
+
                 return (await this._executeAction('addNote', params, ankiConnectUrl)).result;
             default:
                 throw new Error('Unknown export mode: ' + mode);
@@ -871,6 +1036,191 @@ export class Anki {
         }
 
         return wordField.value;
+    }
+
+    // Updates the note, then (if requested) merges it into an older duplicate as a new Kiku field group
+    private async _updateNoteFieldsAndMerge(
+        noteId: number,
+        params: any,
+        tags: string[],
+        fieldGrouping: FieldGrouping | undefined,
+        ankiConnectUrl?: string
+    ) {
+        // Update the note first so that it is complete and usable even if the merge fails
+        const result = await this._updateNoteFields(noteId, params, tags, ankiConnectUrl);
+
+        if (fieldGrouping === undefined || fieldGrouping.targetNoteId === noteId) {
+            return result;
+        }
+
+        return this._mergeExistingNoteInto(noteId, fieldGrouping, params, tags, ankiConnectUrl);
+    }
+
+    // Merges the exported fields into an existing note as a new Kiku field group, instead of
+    // creating a duplicate note. The word field identifies the note and is not grouped.
+    private async _mergeIntoNote(
+        { targetNoteId, order }: FieldGrouping,
+        params: any,
+        tags: string[],
+        ankiConnectUrl?: string
+    ) {
+        const target = await this._fetchNoteForMerge(targetNoteId, ankiConnectUrl);
+        const groupedFieldNames = this._groupedFieldNames(params);
+        const sourceFields: { [fieldName: string]: string } = {};
+
+        for (const fieldName of groupedFieldNames) {
+            sourceFields[fieldName] = params.note.fields[fieldName] ?? '';
+        }
+
+        await this._applyGroupedFields(target, sourceFields, groupedFieldNames, order, ankiConnectUrl);
+
+        if (tags.length > 0) {
+            await this._executeAction('addTags', { notes: [targetNoteId], tags: tags.join(' ') }, ankiConnectUrl);
+        }
+
+        if (this.settingsProvider.ankiRefreshBrowserAfterUpdate) {
+            await this._refreshBrowser(targetNoteId, ankiConnectUrl);
+        }
+
+        return this._wordOrNoteId(target);
+    }
+
+    // Merges an existing (already updated) note into an older duplicate as a new Kiku field group,
+    // copies its tags, and optionally deletes it. Deletion is the last step so that a failed merge
+    // leaves the source note intact.
+    private async _mergeExistingNoteInto(
+        sourceNoteId: number,
+        { targetNoteId, order, deleteDuplicate }: FieldGrouping,
+        params: any,
+        tags: string[],
+        ankiConnectUrl?: string
+    ) {
+        const [source, target] = await Promise.all([
+            this._fetchNoteForMerge(sourceNoteId, ankiConnectUrl),
+            this._fetchNoteForMerge(targetNoteId, ankiConnectUrl),
+        ]);
+        const groupedFieldNames = this._groupedFieldNames(params);
+        const sourceFields: { [fieldName: string]: string } = {};
+
+        for (const fieldName of groupedFieldNames) {
+            sourceFields[fieldName] = source.fields[fieldName]?.value ?? '';
+        }
+
+        await this._applyGroupedFields(target, sourceFields, groupedFieldNames, order, ankiConnectUrl);
+
+        const mergedTags = mergedFieldGroupingTags(tags, source.tags ?? []);
+
+        if (mergedTags.length > 0) {
+            await this._executeAction('addTags', { notes: [targetNoteId], tags: mergedTags.join(' ') }, ankiConnectUrl);
+        }
+
+        if (deleteDuplicate ?? this.settingsProvider.fieldGroupingDeleteDuplicate) {
+            await this._executeAction('deleteNotes', { notes: [sourceNoteId] }, ankiConnectUrl);
+        }
+
+        if (this.settingsProvider.ankiRefreshBrowserAfterUpdate) {
+            await this._refreshBrowser(targetNoteId, ankiConnectUrl);
+        }
+
+        return this._wordOrNoteId(target);
+    }
+
+    private async _fetchNoteForMerge(noteId: number, ankiConnectUrl?: string): Promise<NoteInfo> {
+        const infoResponse = await this._executeAction('notesInfo', { notes: [noteId] }, ankiConnectUrl);
+        const info: NoteInfo | undefined = infoResponse.result?.[0];
+
+        if (!info || info.noteId !== noteId || !info.fields) {
+            throw new Error(`Could not merge notes because note ${noteId} could not be fetched`);
+        }
+
+        return info;
+    }
+
+    // Fields that take part in grouping: everything asbplayer exports (except the word field, which
+    // identifies the note) plus the configured additional fields and Kiku's furigana field
+    private _groupedFieldNames(params: any): string[] {
+        const wordField = this.settingsProvider.wordField;
+        const names = new Set<string>([
+            ...Object.keys(params.note.fields),
+            ...(this.settingsProvider.fieldGroupingAdditionalFields ?? []),
+            kikuSentenceFuriganaField,
+        ]);
+        return [...names].filter((name) => name && name !== wordField);
+    }
+
+    private async _applyGroupedFields(
+        target: NoteInfo,
+        sourceFields: { [fieldName: string]: string },
+        groupedFieldNames: string[],
+        order: FieldGrouping['order'],
+        ankiConnectUrl?: string
+    ) {
+        const imageField = this.settingsProvider.imageField;
+        const sentenceField = this.settingsProvider.sentenceField;
+        const targetFields: { [fieldName: string]: string } = {};
+        const fieldModes: { [fieldName: string]: FieldGroupingMode } = {};
+
+        for (const fieldName of groupedFieldNames) {
+            if (!(fieldName in target.fields)) {
+                // Unknown fields would fail the whole update
+                delete sourceFields[fieldName];
+                continue;
+            }
+
+            let targetValue = target.fields[fieldName]?.value ?? '';
+
+            if (fieldName === kikuSentenceFuriganaField) {
+                // Kiku shows the furigana field instead of the sentence whenever it is non-empty, so a
+                // context without furigana would render with no sentence. Fill the missing side with
+                // that context's plain sentence so that every page keeps a sentence and existing
+                // furigana is preserved.
+                const sourceHasFurigana = (sourceFields[fieldName] ?? '').trim() !== '';
+                const targetHasFurigana = targetValue.trim() !== '';
+
+                if (!sourceHasFurigana && !targetHasFurigana) {
+                    delete sourceFields[fieldName];
+                    continue;
+                }
+
+                if (!sourceHasFurigana) {
+                    sourceFields[fieldName] = sentenceField ? (sourceFields[sentenceField] ?? '') : '';
+                }
+
+                if (!targetHasFurigana) {
+                    targetValue = sentenceField ? (target.fields[sentenceField]?.value ?? '') : '';
+                }
+            }
+
+            fieldModes[fieldName] = fieldName === imageField ? 'image' : 'text';
+            targetFields[fieldName] = targetValue;
+        }
+
+        const mergedFields = buildGroupedFields({
+            sourceFields,
+            targetFields,
+            fieldModes,
+            targetNoteId: target.noteId,
+            order,
+            // Anki note IDs are creation timestamps, so a timestamp sorts after existing groups
+            // and is rendered as a date by Kiku
+            preferredSourceGroupId: Date.now(),
+        });
+
+        if (Object.keys(mergedFields).length === 0) {
+            throw new Error('No fields contained data to merge into the existing note');
+        }
+
+        await this._executeAction(
+            'updateNoteFields',
+            { note: { id: target.noteId, fields: mergedFields } },
+            ankiConnectUrl
+        );
+    }
+
+    private _wordOrNoteId(note: NoteInfo) {
+        const wordField = this.settingsProvider.wordField;
+        const wordValue = wordField ? note.fields[wordField]?.value : undefined;
+        return wordValue ? wordValue : note.noteId;
     }
 
     private async _refreshBrowser(noteId: number, ankiConnectUrl?: string) {

@@ -5,6 +5,7 @@ import { fetchExtensionConfig } from '@project/extension/src/services/extension-
 import { SettingsProvider, supportedLanguages as defaultSupportedLanguages } from '@project/common/settings';
 import { ExtensionSettingsStorage } from '@project/extension/src/services/extension-settings-storage';
 import type { PublicPath } from 'wxt/browser';
+import { mergeLocalizationStrings } from '@project/extension/src/services/localization-strings';
 
 const stringsKeyForLang = (lang: string) => `locStrings-${lang}`;
 const versionKeyForLang = (lang: string) => `locVersion-${lang}`;
@@ -16,11 +17,16 @@ export interface Localization {
 }
 
 export const fetchLocalization = async (lang: string): Promise<Localization> => {
-    return (
-        (await cachedStringsForLang(lang)) ??
-        (await bundledStringsForLang(lang)) ??
-        (await bundledStringsForLang(project.defaultLanguage))!
-    );
+    const bundled = (await bundledStringsForLang(lang)) ?? (await bundledStringsForLang(project.defaultLanguage))!;
+    const cached = await cachedStringsForLang(lang);
+
+    if (cached === undefined) {
+        return bundled;
+    }
+
+    // Downloaded strings can lag behind a freshly installed extension build, so use the bundled
+    // strings for any keys they are missing
+    return { lang, strings: mergeLocalizationStrings(cached.strings, bundled.strings) };
 };
 
 export const fetchSupportedLanguages = async (): Promise<string[]> => {

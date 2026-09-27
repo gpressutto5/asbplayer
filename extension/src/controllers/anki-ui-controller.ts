@@ -9,9 +9,11 @@ import type {
     AnkiUiBridgeRerecordMessage,
     AnkiUiBridgeResumeMessage,
     AnkiUiBridgeRewindMessage,
+    AnkiUiFieldGroupingState,
     AnkiUiInitialState,
     AnkiUiResumeState,
     AnkiUiSavedState,
+    FieldGroupingDecisionMessage,
     CardExportedDialogMessage,
     CardUpdatedDialogMessage,
     ClipboardWriteForegroundMessage,
@@ -21,6 +23,7 @@ import type {
     SettingsUpdatedMessage,
     ShowAnkiUiMessage,
     ShowCardSelectUiMessage,
+    ShowFieldGroupingUiMessage,
     VideoToExtensionCommand,
 } from '@project/common';
 import { PostMinePlayback } from '@project/common';
@@ -68,6 +71,7 @@ export default class AnkiUiController {
     private focusInListener?: (event: FocusEvent) => void;
     private _settings?: AnkiDialogSettings;
     private _inTutorial: boolean;
+    private _wasPlayingBeforeFieldGrouping = false;
 
     constructor() {
         this.frame = uiFrameForHtml(html);
@@ -175,6 +179,26 @@ export default class AnkiUiController {
             customFieldValues,
             inTutorial: this._inTutorial,
             ...(await this._additionalUiState(context)),
+        };
+        client.updateState(state);
+    }
+
+    // Shows only the duplicate card grouping decision dialog for a note that is about to be updated
+    async showFieldGrouping(context: Binding, { card, noteId, word, candidates }: ShowFieldGroupingUiMessage) {
+        if (!this._settings) {
+            throw new Error('Unable to show field grouping UI because settings are missing.');
+        }
+
+        this._wasPlayingBeforeFieldGrouping = !context.video.paused;
+        this._prepareShow(context);
+        const client = await this._client(context);
+        const state: AnkiUiFieldGroupingState = {
+            type: 'fieldGrouping',
+            settings: this._settings,
+            card,
+            noteId,
+            word,
+            candidates,
         };
         client.updateState(state);
     }
@@ -364,6 +388,16 @@ export default class AnkiUiController {
                             send(cardExportedDialogCommand);
                             return;
                         }
+                        case 'field-grouping-decision': {
+                            // Finish the paused card update in the background, then close the UI below
+                            const decisionCommand: VideoToExtensionCommand<FieldGroupingDecisionMessage> = {
+                                sender: 'asbplayer-video',
+                                message: message as FieldGroupingDecisionMessage,
+                                src: context.registeredVideoSrc,
+                            };
+                            send(decisionCommand);
+                            break;
+                        }
                     }
 
                     context.keyBindings.bind(context);
@@ -389,6 +423,22 @@ export default class AnkiUiController {
                     }
 
                     switch (message.command) {
+                        case 'field-grouping-decision': {
+                            // The video was paused to show the dialog; resume according to the post-mine preference
+                            switch (context.postMinePlayback) {
+                                case PostMinePlayback.remember:
+                                    if (this._wasPlayingBeforeFieldGrouping) {
+                                        void context.play();
+                                    }
+                                    break;
+                                case PostMinePlayback.play:
+                                    void context.play();
+                                    break;
+                                case PostMinePlayback.pause:
+                                    break;
+                            }
+                            break;
+                        }
                         case 'resume': {
                             const resumeMessage = message as AnkiUiBridgeResumeMessage;
                             context.ankiUiSavedState = resumeMessage.uiState;

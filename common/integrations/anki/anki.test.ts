@@ -6,6 +6,8 @@ import {
     escapeAnkiQuery,
     exportCard,
     inheritHtmlMarkup,
+    resolveAutomaticFieldGrouping,
+    resolveAutomaticFieldGroupingForNote,
 } from '@project/common/integrations/anki';
 import type { AnkiSettings } from '@project/common/settings';
 import type { CardModel, Fetcher } from '@project/common';
@@ -43,6 +45,11 @@ const testAnkiSettings: AnkiSettings = {
     mediaFragmentTrimEnd: 200,
     mediaFragmentMaxClipLength: 10000,
     trimBlackBars: false,
+    fieldGroupingEnabled: false,
+    fieldGroupingAutoMerge: false,
+    fieldGroupingOrder: 'front',
+    fieldGroupingDeleteDuplicate: true,
+    fieldGroupingAdditionalFields: [],
     surroundingSubtitlesCountRadius: 0,
     surroundingSubtitlesTimeRadius: 0,
     ankiFieldSettings: {
@@ -2138,5 +2145,597 @@ describe('refreshing the Anki card browser after an update', () => {
         );
 
         consoleError.mockRestore();
+    });
+});
+
+describe('field grouping', () => {
+    const fieldGroupingSettings: AnkiSettings = {
+        ...testAnkiSettings,
+        fieldGroupingEnabled: true,
+        fieldGroupingOrder: 'front',
+        tags: ['asbplayer'],
+    };
+
+    const groupingFetcher = (notes: Partial<NoteInfo>[], onAction?: (body: any) => any) => {
+        const fetcher = new MockFetcher();
+        fetcher.fetch.mockImplementation(async (_url: any, body: any) => {
+            const custom = onAction?.(body);
+
+            if (custom !== undefined) {
+                return custom;
+            }
+
+            switch (body.action) {
+                case 'findNotes':
+                    return ankiConnectResponse(notes.map((note) => note.noteId));
+                case 'notesInfo':
+                    return ankiConnectResponse(
+                        (body.params.notes as number[]).map((noteId) =>
+                            makeNoteInfo({ modelName: 'Sentence', ...notes.find((note) => note.noteId === noteId) })
+                        )
+                    );
+                default:
+                    return ankiConnectResponse(null);
+            }
+        });
+        return fetcher;
+    };
+
+    const requestedActions = (fetcher: MockFetcher) =>
+        fetcher.fetch.mock.calls.map(([, body]: [any, any]) => ({ action: body.action, params: body.params }));
+
+    it('finds exact duplicates of the same note type, oldest first', async () => {
+        const fetcher = groupingFetcher([
+            {
+                noteId: 300,
+                fields: { Word: { value: '食べる', order: 0 }, Sentence: { value: '<b>三</b><br>3', order: 1 } },
+                tags: ['c'],
+            },
+            { noteId: 100, fields: { Word: { value: ' 食べる ', order: 0 }, Sentence: { value: '一', order: 1 } } },
+            { noteId: 200, fields: { Word: { value: '食べた', order: 0 } } },
+            { noteId: 250, modelName: 'Other', fields: { Word: { value: '食べる', order: 0 } } },
+        ]);
+        const anki = new Anki(fieldGroupingSettings, fetcher);
+
+        const candidates = await anki.findFieldGroupingCandidates('<b>食べる</b>');
+
+        expect(candidates).toEqual([
+            { noteId: 100, modelName: 'Sentence', sentence: '一', tags: ['tag1'] },
+            { noteId: 300, modelName: 'Sentence', sentence: '三\n3', tags: ['c'] },
+        ]);
+        expect(requestedActions(fetcher)[0]).toEqual({
+            action: 'findNotes',
+            params: { query: '"note:Sentence" "Word:食べる"' },
+        });
+    });
+
+    it('does not search when the word or note type is not configured', async () => {
+        const fetcher = groupingFetcher([{ noteId: 100 }]);
+        const anki = new Anki({ ...fieldGroupingSettings, wordField: '' }, fetcher);
+
+        expect(await anki.findFieldGroupingCandidates('食べる')).toEqual([]);
+        expect(await new Anki(fieldGroupingSettings, fetcher).findFieldGroupingCandidates(' ')).toEqual([]);
+        expect(fetcher.fetch).not.toHaveBeenCalled();
+    });
+
+    it('merges the exported fields into the target note as a new group', async () => {
+        const fetcher = groupingFetcher(
+            [
+                {
+                    noteId: 1000,
+                    fields: {
+                        Word: { value: '食べる', order: 0 },
+                        Sentence: { value: '古い文', order: 1 },
+                        Image: { value: '<img src="old.jpeg">', order: 2 },
+                        Audio: { value: '[sound:old.mp3]', order: 3 },
+                        Definition: { value: '', order: 4 },
+                        Source: { value: '', order: 5 },
+                        Url: { value: '', order: 6 },
+                        Track1: { value: '', order: 7 },
+                        Track2: { value: '', order: 8 },
+                        Track3: { value: '', order: 9 },
+                        MiscInfo: { value: 'memo', order: 10 },
+                    },
+                },
+            ],
+            (body) => (body.action === 'storeMediaFile' ? ankiConnectResponse(body.params.filename) : undefined)
+        );
+        const anki = new Anki(
+            { ...fieldGroupingSettings, fieldGroupingAdditionalFields: ['MiscInfo', 'Missing'] },
+            fetcher
+        );
+        const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(5000);
+
+        const result = await anki.export(
+            makeExportArguments({
+                text: '新しい文',
+                track1: undefined,
+                track2: undefined,
+                definition: undefined,
+                url: undefined,
+                source: undefined,
+                word: '食べる',
+                audioClip: makeAudioClip(),
+                image: makeImage(),
+                tags: ['asbplayer'],
+                fieldGrouping: { targetNoteId: 1000, order: 'front' },
+            })
+        );
+        nowSpy.mockRestore();
+
+        expect(result).toEqual('食べる');
+        const actions = requestedActions(fetcher);
+        expect(actions.map(({ action }) => action)).toEqual([
+            'storeMediaFile',
+            'storeMediaFile',
+            'notesInfo',
+            'updateNoteFields',
+            'addTags',
+        ]);
+        const updateParams = actions[3].params;
+        expect(updateParams.note.id).toEqual(1000);
+        expect(updateParams.note.fields.Sentence).toEqual(
+            '<span data-group-id="5000">新しい文</span>\n<span data-group-id="1000">古い文</span>'
+        );
+        expect(updateParams.note.fields.Image).toMatch(
+            /^<img data-group-id="5000" src="asbp_image_name__[A-Za-z0-9]{8}\.jpeg">\n<img data-group-id="1000" src="old\.jpeg">$/
+        );
+        expect(updateParams.note.fields.Audio).toMatch(
+            /^<span data-group-id="5000">\[sound:asbp_clip_name__[A-Za-z0-9]{8}\.mp3\]<\/span>\n<span data-group-id="1000">\[sound:old\.mp3\]<\/span>$/
+        );
+        expect(updateParams.note.fields.MiscInfo).toEqual('<span data-group-id="1000">memo</span>');
+        expect(updateParams.note.fields.Word).toBeUndefined();
+        expect(updateParams.note.fields.Missing).toBeUndefined();
+        expect(actions[4]).toEqual({ action: 'addTags', params: { notes: [1000], tags: 'asbplayer' } });
+    });
+
+    it('fails when the target note no longer exists', async () => {
+        const fetcher = groupingFetcher([], () => undefined);
+        const anki = new Anki(fieldGroupingSettings, fetcher);
+
+        await expect(
+            anki.export(makeExportArguments({ fieldGrouping: { targetNoteId: 1000, order: 'front' } }))
+        ).rejects.toThrow('Could not merge notes because note 1000 could not be fetched');
+        expect(requestedActions(fetcher).map(({ action }) => action)).not.toContain('updateNoteFields');
+    });
+
+    it('creates a new note when no field grouping is requested', async () => {
+        const fetcher = groupingFetcher([]);
+        const anki = new Anki(fieldGroupingSettings, fetcher);
+
+        await anki.export(makeExportArguments());
+
+        expect(requestedActions(fetcher).map(({ action }) => action)).toEqual(['addNote']);
+    });
+
+    it('resolves automatic grouping into the oldest duplicate only when enabled', async () => {
+        const notes = [
+            { noteId: 300, fields: { Word: { value: 'term', order: 0 } } },
+            { noteId: 100, fields: { Word: { value: 'term', order: 0 } } },
+        ];
+        const autoSettings: AnkiSettings = {
+            ...fieldGroupingSettings,
+            fieldGroupingAutoMerge: true,
+            fieldGroupingOrder: 'back',
+        };
+
+        expect(
+            await resolveAutomaticFieldGrouping(new Anki(autoSettings, groupingFetcher(notes)), autoSettings, 'term')
+        ).toEqual({ targetNoteId: 100, order: 'back' });
+        expect(
+            await resolveAutomaticFieldGrouping(new Anki(autoSettings, groupingFetcher([])), autoSettings, 'term')
+        ).toBeUndefined();
+        expect(
+            await resolveAutomaticFieldGrouping(
+                new Anki(fieldGroupingSettings, groupingFetcher(notes)),
+                fieldGroupingSettings,
+                'term'
+            )
+        ).toBeUndefined();
+        expect(
+            await resolveAutomaticFieldGrouping(new Anki(autoSettings, groupingFetcher(notes)), autoSettings, undefined)
+        ).toBeUndefined();
+    });
+
+    it('finds only older duplicates of an existing note based on its own word', async () => {
+        const fetcher = groupingFetcher([
+            { noteId: 500, fields: { Word: { value: '<b>食べる</b>', order: 0 } }, tags: ['new'] },
+            { noteId: 100, fields: { Word: { value: '食べる', order: 0 }, Sentence: { value: '一', order: 1 } } },
+            { noteId: 300, fields: { Word: { value: '食べる', order: 0 }, Sentence: { value: '三', order: 1 } } },
+            { noteId: 700, fields: { Word: { value: '食べる', order: 0 }, Sentence: { value: '七', order: 1 } } },
+        ]);
+        const anki = new Anki(fieldGroupingSettings, fetcher);
+
+        const { word, candidates } = await anki.findFieldGroupingCandidatesForNote(500);
+
+        expect(word).toEqual('<b>食べる</b>');
+        expect(candidates.map((c) => c.noteId)).toEqual([100, 300]);
+        expect(requestedActions(fetcher)[0]).toEqual({ action: 'notesInfo', params: { notes: [500] } });
+    });
+
+    it('returns the last created note id', async () => {
+        const fetcher = groupingFetcher([{ noteId: 3 }, { noteId: 9 }, { noteId: 5 }]);
+        const anki = new Anki(fieldGroupingSettings, fetcher);
+
+        expect(await anki.findLastCreatedNoteId()).toEqual(9);
+        expect(requestedActions(fetcher)[0]).toEqual({ action: 'findNotes', params: { query: 'added:1' } });
+        expect(await new Anki(fieldGroupingSettings, groupingFetcher([])).findLastCreatedNoteId()).toBeUndefined();
+    });
+
+    it('updates the note, merges it into the target, copies tags and deletes it in update mode', async () => {
+        const notes: Partial<NoteInfo>[] = [
+            {
+                noteId: 5000,
+                tags: ['yomitan', 'leech', 'Marked'],
+                fields: {
+                    Word: { value: '食べる', order: 0 },
+                    Sentence: { value: '', order: 1 },
+                    Image: { value: '', order: 2 },
+                    Audio: { value: '', order: 3 },
+                    Glossary: { value: 'to eat', order: 4 },
+                    MiscInfo: { value: 'from yomitan', order: 5 },
+                },
+            },
+            {
+                noteId: 1000,
+                tags: ['old'],
+                fields: {
+                    Word: { value: '食べる', order: 0 },
+                    Sentence: { value: '古い文', order: 1 },
+                    Image: { value: '<img src="old.jpeg">', order: 2 },
+                    Audio: { value: '[sound:old.mp3]', order: 3 },
+                    Glossary: { value: 'to eat', order: 4 },
+                    MiscInfo: { value: '', order: 5 },
+                },
+            },
+        ];
+        const fetcher = groupingFetcher(notes, (body) => {
+            if (body.action === 'storeMediaFile') {
+                return ankiConnectResponse(body.params.filename);
+            }
+
+            if (body.action === 'updateNoteFields' && body.params.note.id === 5000) {
+                // Simulate the source note having been updated with asbplayer's fields
+                notes[0] = {
+                    ...notes[0],
+                    fields: { ...notes[0].fields, ...mapFields(body.params.note.fields) },
+                };
+                return ankiConnectResponse(null);
+            }
+
+            return undefined;
+        });
+        const mapFields = (fields: { [name: string]: string }) =>
+            Object.fromEntries(Object.entries(fields).map(([name, value], i) => [name, { value, order: i }]));
+        const anki = new Anki({ ...fieldGroupingSettings, fieldGroupingAdditionalFields: ['MiscInfo'] }, fetcher);
+        const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(6000);
+
+        const result = await anki.export(
+            makeExportArguments({
+                text: '新しい文',
+                track1: undefined,
+                track2: undefined,
+                definition: undefined,
+                url: undefined,
+                source: undefined,
+                word: undefined,
+                audioClip: makeAudioClip(),
+                image: makeImage(),
+                tags: ['asbplayer'],
+                mode: 'updateSpecific',
+                noteId: 5000,
+                fieldGrouping: { targetNoteId: 1000, order: 'front', deleteDuplicate: true },
+            })
+        );
+        nowSpy.mockRestore();
+
+        expect(result).toEqual('食べる');
+        const actions = requestedActions(fetcher);
+        expect(actions.map(({ action }) => action)).toEqual([
+            'storeMediaFile',
+            'storeMediaFile',
+            'notesInfo',
+            'updateNoteFields',
+            'addTags',
+            'notesInfo',
+            'notesInfo',
+            'updateNoteFields',
+            'addTags',
+            'deleteNotes',
+        ]);
+        // The source note is updated first so that it is complete if the merge fails
+        expect(actions[3].params.note.id).toEqual(5000);
+        const merge = actions[7].params.note;
+        expect(merge.id).toEqual(1000);
+        expect(merge.fields.Sentence).toEqual(
+            '<span data-group-id="6000">新しい文</span>\n<span data-group-id="1000">古い文</span>'
+        );
+        expect(merge.fields.Audio).toMatch(
+            /^<span data-group-id="6000">\[sound:asbp_clip_name__[A-Za-z0-9]{8}\.mp3\]<\/span>\n<span data-group-id="1000">\[sound:old\.mp3\]<\/span>$/
+        );
+        expect(merge.fields.Image).toMatch(/^<img data-group-id="6000" src="asbp_image_name__[A-Za-z0-9]{8}\.jpeg">/);
+        // Additional grouped field taken from the source note itself
+        expect(merge.fields.MiscInfo).toEqual('<span data-group-id="6000">from yomitan</span>');
+        expect(merge.fields.Word).toBeUndefined();
+        expect(merge.fields.Glossary).toBeUndefined();
+        // Source tags are copied without Anki's special tags, deduplicated with the export tags
+        expect(actions[8]).toEqual({ action: 'addTags', params: { notes: [1000], tags: 'asbplayer yomitan' } });
+        expect(actions[9]).toEqual({ action: 'deleteNotes', params: { notes: [5000] } });
+    });
+
+    it("fills Kiku's furigana field with the plain sentence for a context without furigana", async () => {
+        const notes: Partial<NoteInfo>[] = [
+            {
+                noteId: 5000,
+                fields: {
+                    Word: { value: 'term', order: 0 },
+                    Sentence: { value: 'new', order: 1 },
+                    SentenceFurigana: { value: '', order: 2 },
+                },
+            },
+            {
+                noteId: 1000,
+                fields: {
+                    Word: { value: 'term', order: 0 },
+                    Sentence: { value: 'old', order: 1 },
+                    SentenceFurigana: { value: '彼[かれ]は', order: 2 },
+                },
+            },
+        ];
+        const fetcher = groupingFetcher(notes);
+        await new Anki(fieldGroupingSettings, fetcher).export(
+            makeExportArguments({
+                text: 'new',
+                track1: undefined,
+                track2: undefined,
+                definition: undefined,
+                url: undefined,
+                source: undefined,
+                word: undefined,
+                mode: 'updateSpecific',
+                noteId: 5000,
+                fieldGrouping: { targetNoteId: 1000, order: 'front' },
+            })
+        );
+
+        const merge = requestedActions(fetcher).filter(
+            ({ action, params }) => action === 'updateNoteFields' && params.note.id === 1000
+        )[0].params.note;
+        expect(merge.fields.Sentence).toMatch(
+            /^<span data-group-id="\d+">new<\/span>\n<span data-group-id="1000">old<\/span>$/
+        );
+        // The existing furigana is kept; the new context gets its plain sentence so Kiku still shows one
+        expect(merge.fields.SentenceFurigana).toMatch(
+            /^<span data-group-id="\d+">new<\/span>\n<span data-group-id="1000">彼\[かれ\]は<\/span>$/
+        );
+    });
+
+    it("fills the existing note's side of Kiku's furigana field when only the new context has furigana", async () => {
+        const notes: Partial<NoteInfo>[] = [
+            {
+                noteId: 5000,
+                fields: {
+                    Word: { value: 'term', order: 0 },
+                    Sentence: { value: 'new', order: 1 },
+                    SentenceFurigana: { value: '新[あたら]しい', order: 2 },
+                },
+            },
+            {
+                noteId: 1000,
+                fields: {
+                    Word: { value: 'term', order: 0 },
+                    Sentence: { value: 'old', order: 1 },
+                    SentenceFurigana: { value: '', order: 2 },
+                },
+            },
+        ];
+        const fetcher = groupingFetcher(notes);
+        const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(6000);
+        await new Anki(fieldGroupingSettings, fetcher).export(
+            makeExportArguments({
+                text: 'new',
+                track1: undefined,
+                track2: undefined,
+                definition: undefined,
+                url: undefined,
+                source: undefined,
+                word: undefined,
+                mode: 'updateSpecific',
+                noteId: 5000,
+                fieldGrouping: { targetNoteId: 1000, order: 'front' },
+            })
+        );
+        nowSpy.mockRestore();
+
+        const merge = requestedActions(fetcher).filter(
+            ({ action, params }) => action === 'updateNoteFields' && params.note.id === 1000
+        )[0].params.note;
+        expect(merge.fields.SentenceFurigana).toEqual(
+            '<span data-group-id="6000">新[あたら]しい</span>\n<span data-group-id="1000">old</span>'
+        );
+    });
+
+    it("leaves Kiku's furigana field alone when neither context has furigana", async () => {
+        const notes: Partial<NoteInfo>[] = [
+            {
+                noteId: 5000,
+                fields: {
+                    Word: { value: 'term', order: 0 },
+                    Sentence: { value: 'new', order: 1 },
+                    SentenceFurigana: { value: '', order: 2 },
+                },
+            },
+            {
+                noteId: 1000,
+                fields: {
+                    Word: { value: 'term', order: 0 },
+                    Sentence: { value: 'old', order: 1 },
+                    SentenceFurigana: { value: '', order: 2 },
+                },
+            },
+        ];
+        const fetcher = groupingFetcher(notes);
+        await new Anki(fieldGroupingSettings, fetcher).export(
+            makeExportArguments({
+                text: 'new',
+                track1: undefined,
+                track2: undefined,
+                definition: undefined,
+                url: undefined,
+                source: undefined,
+                word: undefined,
+                mode: 'updateSpecific',
+                noteId: 5000,
+                fieldGrouping: { targetNoteId: 1000, order: 'front' },
+            })
+        );
+
+        const merge = requestedActions(fetcher).filter(
+            ({ action, params }) => action === 'updateNoteFields' && params.note.id === 1000
+        )[0].params.note;
+        expect(merge.fields.SentenceFurigana).toBeUndefined();
+    });
+
+    it('groups the furigana field normally when both contexts have furigana', async () => {
+        const notes: Partial<NoteInfo>[] = [
+            {
+                noteId: 5000,
+                fields: {
+                    Word: { value: 'term', order: 0 },
+                    Sentence: { value: 'new', order: 1 },
+                    SentenceFurigana: { value: '新[あたら]しい', order: 2 },
+                },
+            },
+            {
+                noteId: 1000,
+                fields: {
+                    Word: { value: 'term', order: 0 },
+                    Sentence: { value: 'old', order: 1 },
+                    SentenceFurigana: { value: '古[ふる]い', order: 2 },
+                },
+            },
+        ];
+        const fetcher = groupingFetcher(notes);
+        const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(6000);
+        await new Anki(fieldGroupingSettings, fetcher).export(
+            makeExportArguments({
+                text: 'new',
+                track1: undefined,
+                track2: undefined,
+                definition: undefined,
+                url: undefined,
+                source: undefined,
+                word: undefined,
+                mode: 'updateSpecific',
+                noteId: 5000,
+                fieldGrouping: { targetNoteId: 1000, order: 'front' },
+            })
+        );
+        nowSpy.mockRestore();
+
+        const merge = requestedActions(fetcher).filter(
+            ({ action, params }) => action === 'updateNoteFields' && params.note.id === 1000
+        )[0].params.note;
+        expect(merge.fields.SentenceFurigana).toEqual(
+            '<span data-group-id="6000">新[あたら]しい</span>\n<span data-group-id="1000">古[ふる]い</span>'
+        );
+    });
+
+    it('keeps the duplicate when deletion is disabled and falls back to the setting', async () => {
+        const notes: Partial<NoteInfo>[] = [
+            { noteId: 5000, fields: { Word: { value: 'term', order: 0 }, Sentence: { value: 'new', order: 1 } } },
+            { noteId: 1000, fields: { Word: { value: 'term', order: 0 }, Sentence: { value: 'old', order: 1 } } },
+        ];
+        const exportArgs = makeExportArguments({
+            text: 'new',
+            track1: undefined,
+            track2: undefined,
+            definition: undefined,
+            url: undefined,
+            source: undefined,
+            word: undefined,
+            mode: 'updateLast',
+            fieldGrouping: { targetNoteId: 1000, order: 'back' },
+        });
+
+        const keepFetcher = groupingFetcher(notes);
+        await new Anki({ ...fieldGroupingSettings, fieldGroupingDeleteDuplicate: false }, keepFetcher).export(
+            exportArgs
+        );
+        expect(requestedActions(keepFetcher).map(({ action }) => action)).not.toContain('deleteNotes');
+        // updateLast resolves the newest note as the source
+        expect(requestedActions(keepFetcher)[1]).toEqual({ action: 'notesInfo', params: { notes: [5000] } });
+
+        const deleteFetcher = groupingFetcher(notes);
+        await new Anki(fieldGroupingSettings, deleteFetcher).export(exportArgs);
+        expect(requestedActions(deleteFetcher).map(({ action }) => action)).toContain('deleteNotes');
+    });
+
+    it('does not merge when the target is the note being updated', async () => {
+        const fetcher = groupingFetcher([
+            { noteId: 5000, fields: { Word: { value: 'term', order: 0 }, Sentence: { value: 'x', order: 1 } } },
+        ]);
+        await new Anki(fieldGroupingSettings, fetcher).export(
+            makeExportArguments({
+                mode: 'updateSpecific',
+                noteId: 5000,
+                fieldGrouping: { targetNoteId: 5000, order: 'front' },
+            })
+        );
+        expect(requestedActions(fetcher).map(({ action }) => action)).toEqual([
+            'notesInfo',
+            'updateNoteFields',
+            'addTags',
+        ]);
+    });
+
+    it('resolves automatic grouping for an existing note only when enabled', async () => {
+        const notes = [
+            { noteId: 500, fields: { Word: { value: 'term', order: 0 } } },
+            { noteId: 300, fields: { Word: { value: 'term', order: 0 } } },
+            { noteId: 100, fields: { Word: { value: 'term', order: 0 } } },
+        ];
+        const autoSettings: AnkiSettings = {
+            ...fieldGroupingSettings,
+            fieldGroupingAutoMerge: true,
+            fieldGroupingDeleteDuplicate: false,
+        };
+
+        expect(
+            await resolveAutomaticFieldGroupingForNote(
+                new Anki(autoSettings, groupingFetcher(notes)),
+                autoSettings,
+                500
+            )
+        ).toEqual({ targetNoteId: 100, order: 'front', deleteDuplicate: false });
+        expect(
+            await resolveAutomaticFieldGroupingForNote(
+                new Anki(autoSettings, groupingFetcher(notes)),
+                autoSettings,
+                100
+            )
+        ).toBeUndefined();
+        expect(
+            await resolveAutomaticFieldGroupingForNote(
+                new Anki(fieldGroupingSettings, groupingFetcher(notes)),
+                fieldGroupingSettings,
+                500
+            )
+        ).toBeUndefined();
+    });
+
+    it('passes field grouping through exportCard', async () => {
+        const fetcher = groupingFetcher(
+            [{ noteId: 1000, fields: { Word: { value: 'term', order: 0 }, Sentence: { value: 'old', order: 1 } } }],
+            (body) => (body.action === 'storeMediaFile' ? ankiConnectResponse(body.params.filename) : undefined)
+        );
+
+        await exportCard(makeCardModel(), fieldGroupingSettings, 'default', fetcher, undefined, {
+            targetNoteId: 1000,
+            order: 'front',
+        });
+
+        expect(requestedActions(fetcher).map(({ action }) => action)).toContain('updateNoteFields');
+        expect(requestedActions(fetcher).map(({ action }) => action)).not.toContain('addNote');
     });
 });

@@ -22,6 +22,8 @@ import type {
     AnkiDialogSettings,
     AnkiUiBridgeExportedMessage,
     AnkiDialogDismissedQuickSelectFtueMessage,
+    AnkiUiFieldGroupingState,
+    FieldGroupingDecisionMessage,
 } from '@project/common';
 import { createTheme } from '@project/common/ui/theme';
 import type { Profile } from '@project/common/settings';
@@ -35,8 +37,9 @@ import type Bridge from '@project/extension/src/ui/bridge';
 import type { PaletteMode } from '@mui/material/styles';
 import type { AnkiDialogState } from '@project/common/ui/components/AnkiDialog';
 import { BridgeFetcher } from '@project/extension/src/ui/bridge-fetcher';
-import type { ExportParams } from '@project/common/integrations/anki';
+import type { ExportParams, FieldGrouping } from '@project/common/integrations/anki';
 import { Anki } from '@project/common/integrations/anki';
+import FieldGroupingDialog from '@project/common/ui/components/FieldGroupingDialog';
 import { v4 as uuidv4 } from 'uuid';
 import { base64ToBlob, blobToBase64 } from '@project/common/util/base64';
 import { isMobile } from '@project/common/environment';
@@ -76,6 +79,8 @@ export default function AnkiUi({ bridge }: Props) {
     const [activeProfile, setActiveProfile] = useState<string>();
     const [ftueHasSeenAnkiDialogQuickSelect, setFtueHasSeenAnkiDialogQuickSelect] = useState<boolean>();
     const [inTutorial, setInTutorial] = useState<boolean>(false);
+    // Set when the UI is shown only to decide how to handle a duplicate of a note being updated
+    const [fieldGroupingRequest, setFieldGroupingRequest] = useState<AnkiUiFieldGroupingState>();
 
     const theme = useMemo(() => createTheme((settings?.themeType ?? 'dark') as PaletteMode), [settings?.themeType]);
     const anki = useMemo(
@@ -116,7 +121,16 @@ export default function AnkiUi({ bridge }: Props) {
                 return;
             }
 
-            const s = (message as UpdateStateMessage).state as AnkiUiState;
+            const s = (message as UpdateStateMessage).state as AnkiUiState | AnkiUiFieldGroupingState;
+
+            if (s.type === 'fieldGrouping') {
+                setSettings(s.settings);
+                setFieldGroupingRequest(s);
+                setOpen(false);
+                return;
+            }
+
+            setFieldGroupingRequest(undefined);
 
             if (s.type === 'initial') {
                 setTimestampInterval((s.audio?.start && s.audio?.end && [s.audio.start, s.audio.end]) || undefined);
@@ -206,6 +220,24 @@ export default function AnkiUi({ bridge }: Props) {
             }
         },
         [anki, bridge, savedState]
+    );
+
+    const handleFieldGroupingDecision = useCallback(
+        (fieldGrouping: FieldGrouping | undefined) => {
+            if (!fieldGroupingRequest) {
+                return;
+            }
+
+            const message: FieldGroupingDecisionMessage = {
+                command: 'field-grouping-decision',
+                card: fieldGroupingRequest.card,
+                noteId: fieldGroupingRequest.noteId,
+                fieldGrouping,
+            };
+            bridge.sendMessageFromServer(message);
+            setFieldGroupingRequest(undefined);
+        },
+        [bridge, fieldGroupingRequest]
     );
 
     const handleCancel = useCallback(() => {
@@ -368,6 +400,18 @@ export default function AnkiUi({ bridge }: Props) {
                         {alert}
                     </Alert>
                 </Snackbar>
+                {settings && fieldGroupingRequest && (
+                    <FieldGroupingDialog
+                        open={true}
+                        word={fieldGroupingRequest.word}
+                        candidates={fieldGroupingRequest.candidates}
+                        defaultOrder={settings.fieldGroupingOrder}
+                        defaultDeleteDuplicate={settings.fieldGroupingDeleteDuplicate}
+                        onMerge={handleFieldGroupingDecision}
+                        onKeepSeparate={() => handleFieldGroupingDecision(undefined)}
+                        onClose={() => handleFieldGroupingDecision(undefined)}
+                    />
+                )}
                 {settings && card && anki && (
                     <AnkiDialog
                         open={open}

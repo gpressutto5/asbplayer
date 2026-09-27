@@ -9,12 +9,20 @@ import type {
     NotifyErrorMessage,
     ShowAnkiUiMessage,
     ShowCardSelectUiMessage,
+    ShowFieldGroupingUiMessage,
 } from '@project/common';
 import { PostMineAction } from '@project/common';
 import type { AnkiSettings, SettingsProvider } from '@project/common/settings';
 import { ankiSettingsKeys } from '@project/common/settings';
 import { v4 as uuidv4 } from 'uuid';
-import { exportCard, DuplicateNoteError } from '@project/common/integrations/anki';
+import type { FieldGrouping } from '@project/common/integrations/anki';
+import {
+    Anki,
+    exportCard,
+    DuplicateNoteError,
+    resolveAutomaticFieldGrouping,
+    resolveAutomaticFieldGroupingForNote,
+} from '@project/common/integrations/anki';
 import type { CopyHistoryRepository } from '@project/common/copy-history';
 import { send, sendToTab } from '@project/extension/src/services/messaging';
 
@@ -44,7 +52,7 @@ export class CardPublisher {
             } else if (postMineAction === PostMineAction.showUpdateCardDialog) {
                 this._showUpdateCardDialog(card, src, tabId);
             } else if (postMineAction === PostMineAction.exportCard) {
-                await this._exportCard(card, src, tabId);
+                await this._exportCard(card, id, src, tabId);
             } else if (postMineAction === PostMineAction.none) {
                 this._notifySaved(savePromise, card, src, tabId);
             }
@@ -90,9 +98,23 @@ export class CardPublisher {
         });
     }
 
-    private async _exportCard(card: CardModel, src: string | undefined, tabId: number) {
+    private async _exportCard(card: CardModel, id: string, src: string | undefined, tabId: number) {
         const ankiSettings = (await this._settingsProvider.get(ankiSettingsKeys)) as AnkiSettings;
-        const cardName = await exportCard(card, ankiSettings, 'default');
+        let fieldGrouping = undefined;
+
+        if (ankiSettings.fieldGroupingEnabled && card.word) {
+            const anki = new Anki(ankiSettings);
+
+            if (ankiSettings.fieldGroupingAutoMerge) {
+                fieldGrouping = await resolveAutomaticFieldGrouping(anki, ankiSettings, card.word);
+            } else if ((await anki.findFieldGroupingCandidates(card.word)).length > 0) {
+                // Let the user decide how to handle the duplicate from the Anki dialog
+                this._showAnkiDialog(card, id, src, tabId);
+                return;
+            }
+        }
+
+        const cardName = await exportCard(card, ankiSettings, 'default', undefined, undefined, fieldGrouping);
 
         const cardExportedCommand: ExtensionToVideoCommand<CardExportedMessage> = {
             sender: 'asbplayer-extension-to-video',
@@ -112,7 +134,9 @@ export class CardPublisher {
 
         let cardName: string = '';
         try {
-            cardName = await exportCard(card, ankiSettings, 'default');
+            // Bulk exports cannot prompt, so duplicates are only merged when automatic merging is enabled
+            const fieldGrouping = await resolveAutomaticFieldGrouping(new Anki(ankiSettings), ankiSettings, card.word);
+            cardName = await exportCard(card, ankiSettings, 'default', undefined, undefined, fieldGrouping);
         } catch (e) {
             if (e instanceof DuplicateNoteError) {
                 // This shouldn't be reachable right now, since we've allowed duplicate note exports.
@@ -165,14 +189,79 @@ export class CardPublisher {
         send(cardExportedCommand);
     }
 
+    // Continues an update that was paused to ask the user how to handle a duplicate note
+    async updateCardWithFieldGrouping(
+        card: CardModel,
+        noteId: number,
+        fieldGrouping: FieldGrouping | undefined,
+        tabId: number,
+        src: string
+    ) {
+        try {
+            const ankiSettings = (await this._settingsProvider.get(ankiSettingsKeys)) as AnkiSettings;
+            await this._updateCardAndNotify(card, ankiSettings, src, tabId, noteId, fieldGrouping);
+        } catch (e) {
+            this._notifyError(e, src, tabId);
+            throw e;
+        }
+    }
+
     private async _updateCard(card: CardModel, src: string | undefined, tabId: number, noteId?: number) {
         const ankiSettings = (await this._settingsProvider.get(ankiSettingsKeys)) as AnkiSettings;
+        let fieldGrouping: FieldGrouping | undefined;
+
+        if (ankiSettings.fieldGroupingEnabled) {
+            const anki = new Anki(ankiSettings);
+            // The note being updated was typically just created by a dictionary extension, so
+            // duplicates are looked up from the note's own word field
+            const sourceNoteId = noteId ?? (await anki.findLastCreatedNoteId());
+
+            if (sourceNoteId !== undefined) {
+                if (ankiSettings.fieldGroupingAutoMerge) {
+                    fieldGrouping = await resolveAutomaticFieldGroupingForNote(anki, ankiSettings, sourceNoteId);
+                } else {
+                    const { word, candidates } = await anki.findFieldGroupingCandidatesForNote(sourceNoteId);
+
+                    if (candidates.length > 0 && src !== undefined) {
+                        // Let the user decide from a dialog in the tab; the update continues from the decision
+                        const showFieldGroupingUiCommand: ExtensionToVideoCommand<ShowFieldGroupingUiMessage> = {
+                            sender: 'asbplayer-extension-to-video',
+                            message: {
+                                command: 'show-field-grouping-ui',
+                                card,
+                                noteId: sourceNoteId,
+                                word,
+                                candidates,
+                            },
+                            src,
+                        };
+                        sendToTab(tabId, showFieldGroupingUiCommand);
+                        return;
+                    }
+                }
+
+                noteId = sourceNoteId;
+            }
+        }
+
+        await this._updateCardAndNotify(card, ankiSettings, src, tabId, noteId, fieldGrouping);
+    }
+
+    private async _updateCardAndNotify(
+        card: CardModel,
+        ankiSettings: AnkiSettings,
+        src: string | undefined,
+        tabId: number,
+        noteId: number | undefined,
+        fieldGrouping: FieldGrouping | undefined
+    ) {
         const cardName = await exportCard(
             card,
             ankiSettings,
             noteId === undefined ? 'updateLast' : 'updateSpecific',
             undefined,
-            noteId
+            noteId,
+            fieldGrouping
         );
 
         const cardUpdatedCommand: ExtensionToVideoCommand<CardUpdatedMessage> = {

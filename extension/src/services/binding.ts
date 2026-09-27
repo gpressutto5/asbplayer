@@ -85,6 +85,7 @@ import type {
     ShowAnkiUiAfterRerecordMessage,
     ShowAnkiUiMessage,
     ShowCardSelectUiMessage,
+    ShowFieldGroupingUiMessage,
     StartRecordingAudioViaCaptureStreamMessage,
     StartRecordingAudioWithTimeoutViaCaptureStreamMessage,
     StartRecordingMediaMessage,
@@ -1267,6 +1268,11 @@ export default class Binding {
                     case 'show-card-select-ui': {
                         const showCardSelectUiMessage = request.message as ShowCardSelectUiMessage;
                         void this.ankiUiController.showCardSelect(this, showCardSelectUiMessage);
+                        break;
+                    }
+                    case 'show-field-grouping-ui': {
+                        const showFieldGroupingUiMessage = request.message as ShowFieldGroupingUiMessage;
+                        void this.ankiUiController.showFieldGrouping(this, showFieldGroupingUiMessage);
                         break;
                     }
                     case 'show-anki-ui-after-rerecord': {

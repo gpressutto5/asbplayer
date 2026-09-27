@@ -208,6 +208,9 @@ export type AnkiSettingsFieldKey = (typeof ankiSettingsFieldKeys)[number];
 export const mediaFragmentFormats = ['jpeg', 'webm'] as const;
 export type MediaFragmentFormatSetting = (typeof mediaFragmentFormats)[number];
 
+// Where newly merged context is placed relative to existing Kiku field groups
+export type FieldGroupingOrder = 'front' | 'back';
+
 // Any setting being added here also needs to be added to SettingsAccessor in use-anki.ts
 export interface AnkiSettings {
     readonly ankiConnectUrl: string;
@@ -245,6 +248,12 @@ export interface AnkiSettings {
     readonly surroundingSubtitlesTimeRadius: number;
     readonly ankiFieldSettings: AnkiFieldSettings;
     readonly customAnkiFieldSettings: CustomAnkiFieldSettings;
+    // Kiku-compatible duplicate card grouping
+    readonly fieldGroupingEnabled: boolean;
+    readonly fieldGroupingAutoMerge: boolean;
+    readonly fieldGroupingOrder: FieldGroupingOrder;
+    readonly fieldGroupingDeleteDuplicate: boolean;
+    readonly fieldGroupingAdditionalFields: string[];
 }
 
 export interface AnkiField {
@@ -303,6 +312,11 @@ const ankiSettingsKeysObject: { [key in keyof AnkiSettings]: boolean } = {
     surroundingSubtitlesTimeRadius: true,
     ankiFieldSettings: true,
     customAnkiFieldSettings: true,
+    fieldGroupingEnabled: true,
+    fieldGroupingAutoMerge: true,
+    fieldGroupingOrder: true,
+    fieldGroupingDeleteDuplicate: true,
+    fieldGroupingAdditionalFields: true,
 };
 
 export const ankiSettingsKeys: (keyof AnkiSettings)[] = Object.keys(ankiSettingsKeysObject) as (keyof AnkiSettings)[];
