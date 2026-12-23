@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+#
+# Updates the personal fork branch that carries the Kiku duplicate card grouping feature
+# on top of upstream asbplayer, then rebuilds the production Chrome extension.
+#
+#   scripts/update-kiku-fork              rebase onto the latest upstream main and build
+#   scripts/update-kiku-fork --release    rebase onto the latest upstream release tag (vX.Y.Z)
+#   scripts/update-kiku-fork --ref <ref>  rebase onto any upstream ref or commit
+#   scripts/update-kiku-fork --test       also run the common and extension test suites
+#   scripts/update-kiku-fork --push       also back up the branch to your GitHub fork
+#   scripts/update-kiku-fork --continue   finish after resolving a rebase conflict by hand
+#   scripts/update-kiku-fork --build-only skip updating, just install and build
+#   scripts/update-kiku-fork --no-build   update the branch only, skip install and build
+#   scripts/update-kiku-fork --changelog  only show the upstream changes from the last update
+#
+# The branch's commits are replayed with `git rebase --onto <new upstream> <old upstream>`,
+# where <old upstream> is remembered in refs/kiku/base. Only the fork's own commits move, no
+# matter how upstream history changed. Conflicts in locale JSON files are resolved
+# automatically by re-adding the fork's new keys onto upstream's version.
+#
+# Output: extension/.output/chrome-mv3 (load it unpacked in chrome://extensions, then hit reload).
+#
+# Keep this script's commit first on the branch, below the feature commits. If a feature commit
+# conflicts mid-rebase, the script must already exist in the working tree for --continue to work.
+
+set -euo pipefail
+
+# Rebasing rewrites this very file, so run from a temporary copy.
+if [ -z "${KIKU_UPDATE_REEXEC:-}" ]; then
+    script_dir="$(cd "$(dirname "$0")" && pwd)"
+    repo_dir="$(git -C "$script_dir" rev-parse --show-toplevel)"
+    tmp_script="$(mktemp -t update-kiku-fork)"
+    cp "$0" "$tmp_script"
+    KIKU_UPDATE_REEXEC=1 KIKU_REPO_DIR="$repo_dir" exec bash "$tmp_script" "$@"
+fi
+
+cd "$KIKU_REPO_DIR"
+
+# Never open a pager (e.g. less) for git output; the script prints and moves on
+export GIT_PAGER=cat PAGER=cat
+
+BRANCH="kiku-field-grouping"
+UPSTREAM_URL="https://github.com/asbplayer/asbplayer.git"
+FORK_URL="https://github.com/gpressutto5/asbplayer.git"
+BASE_REF="refs/kiku/base"
+PENDING_BASE_REF="refs/kiku/pending-base"
+BACKUP_REF="refs/kiku/previous"
+# Upstream commit the branch was on before the last update, for the change log
+PREVIOUS_BASE_REF="refs/kiku/previous-base"
+# The feature builds on black bar trimming, which upstream merged after v1.21.2
+REQUIRED_UPSTREAM_COMMIT="165b6a9ea8cd53bba13e6cbd641be6966a975f49"
+
+target="main"
+run_tests=0
+push=0
+build=1
+updated=0
+mode="update"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --release) target="release" ;;
+        --ref)
+            shift
+            target="${1:?--ref needs a value}"
+            ;;
+        --test) run_tests=1 ;;
+        --push) push=1 ;;
+        --continue) mode="continue" ;;
+        --build-only) mode="build" ;;
+        --no-build) build=0 ;;
+        --changelog) mode="changelog" ;;
+        -h | --help)
+            sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1 (see --help)" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+fail() {
+    printf '\n\033[1;31m%s\033[0m\n' "$*" >&2
+    exit 1
+}
+
+rebase_in_progress() {
+    [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]
+}
+
+# Resolves conflicted locale JSON files: upstream's version plus the keys the fork's commit added.
+resolve_locale_conflicts() {
+    local unresolved=0 file
+    for file in $(git diff --name-only --diff-filter=U); do
+        case "$file" in
+            common/locales/*.json | loc/*.json | loc/*/*.json) ;;
+            *)
+                unresolved=1
+                continue
+                ;;
+        esac
+
+        if node - "$file" <<'EOF'; then
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const file = process.argv[2];
+const stage = (n) => JSON.parse(execFileSync('git', ['show', `:${n}:${file}`], { encoding: 'utf8' }));
+const [base, ours, theirs] = [stage(1), stage(2), stage(3)];
+const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+// Add keys that the fork's commit (theirs) introduced relative to the merge base onto upstream (ours)
+const merge = (base, ours, theirs) => {
+    const theirKeys = Object.keys(theirs);
+    let result = { ...ours };
+    theirKeys.forEach((key, i) => {
+        const baseValue = isObject(base) ? base[key] : undefined;
+        if (key in result) {
+            if (isObject(result[key]) && isObject(theirs[key])) {
+                result[key] = merge(isObject(baseValue) ? baseValue : {}, result[key], theirs[key]);
+            }
+            return;
+        }
+        if (baseValue !== undefined) return; // upstream removed it; keep it removed
+        const after = theirKeys[i - 1];
+        const reordered = {};
+        let inserted = false;
+        for (const [k, v] of Object.entries(result)) {
+            reordered[k] = v;
+            if (k === after) {
+                reordered[key] = theirs[key];
+                inserted = true;
+            }
+        }
+        if (!inserted) reordered[key] = theirs[key];
+        result = reordered;
+    });
+    return result;
+};
+const oursRaw = execFileSync('git', ['show', `:2:${file}`], { encoding: 'utf8' });
+fs.writeFileSync(file, JSON.stringify(merge(base, ours, theirs), null, 4) + (oursRaw.endsWith('\n') ? '\n' : ''));
+EOF
+            git add "$file"
+            echo "  auto-resolved $file"
+        else
+            unresolved=1
+        fi
+    done
+    return $unresolved
+}
+
+finish_rebase() {
+    while rebase_in_progress; do
+        if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+            resolve_locale_conflicts || fail "Rebase stopped on conflicts that need a manual fix:
+$(git diff --name-only --diff-filter=U | sed 's/^/  /')
+
+Fix them, then run:   git add <files> && scripts/update-kiku-fork --continue
+Or give up with:      git rebase --abort   (your branch is restored as it was)"
+        fi
+
+        if git diff --cached --quiet; then
+            # Nothing left of this commit: upstream already contains its changes
+            echo "  skipping a fork commit that upstream already contains"
+            git rebase --skip || true
+            continue
+        fi
+
+        if ! GIT_EDITOR=true git rebase --continue; then
+            if rebase_in_progress && [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+                fail "git rebase --continue failed. Inspect with git status, or run: git rebase --abort"
+            fi
+        fi
+    done
+
+    if git rev-parse -q --verify "$PENDING_BASE_REF" >/dev/null; then
+        git update-ref "$BASE_REF" "$(git rev-parse "$PENDING_BASE_REF")"
+        git update-ref -d "$PENDING_BASE_REF"
+        updated=1
+    fi
+}
+
+update_branch() {
+    if rebase_in_progress; then
+        fail "A rebase is already in progress. Finish it with --continue or run: git rebase --abort"
+    fi
+
+    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+        fail "You have uncommitted changes. Commit or stash them first."
+    fi
+
+    git rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null || fail "Branch $BRANCH not found."
+
+    step "Fetching upstream"
+    git fetch --quiet --tags "$UPSTREAM_URL" '+refs/heads/main:refs/remotes/origin/main'
+
+    local target_commit
+    if [ "$target" = "main" ]; then
+        target_commit="$(git rev-parse origin/main)"
+        echo "  target: upstream main ($(git log -1 --format='%h %s' "$target_commit"))"
+    elif [ "$target" = "release" ]; then
+        local tag
+        tag="$(git tag -l 'v[0-9]*' --sort=-v:refname | head -1)"
+        [ -n "$tag" ] || fail "No release tags found."
+        target_commit="$(git rev-parse "$tag^{commit}")"
+        echo "  target: latest release $tag"
+    else
+        target_commit="$(git rev-parse "$target^{commit}")" || fail "Unknown ref: $target"
+        echo "  target: $target ($(git log -1 --format='%h' "$target_commit"))"
+    fi
+
+    if ! git merge-base --is-ancestor "$REQUIRED_UPSTREAM_COMMIT" "$target_commit"; then
+        fail "That upstream version predates black bar trimming, which the Kiku feature needs.
+Use upstream main (the default) until a release includes it."
+    fi
+
+    local base_commit
+    base_commit="$(git rev-parse -q --verify "$BASE_REF" || true)"
+    if [ -z "$base_commit" ]; then
+        base_commit="$(git merge-base "$BRANCH" "$target_commit")"
+        echo "  no recorded base yet, using merge-base $(git rev-parse --short "$base_commit")"
+    fi
+
+    if [ "$base_commit" = "$target_commit" ]; then
+        echo "  already up to date"
+        git checkout --quiet "$BRANCH"
+        return
+    fi
+
+    echo "  fork commits being moved:"
+    git log --format='    %h %s' "$base_commit..$BRANCH"
+    echo "  new upstream commits: $(git rev-list --count "$base_commit..$target_commit")"
+
+    git update-ref "$BACKUP_REF" "$(git rev-parse "$BRANCH")"
+    git update-ref "$PREVIOUS_BASE_REF" "$base_commit"
+    git update-ref "$PENDING_BASE_REF" "$target_commit"
+
+    step "Rebasing $BRANCH"
+    git checkout --quiet "$BRANCH"
+    git rebase --onto "$target_commit" "$base_commit" "$BRANCH" || true
+    finish_rebase
+    echo "  previous version saved as $BACKUP_REF (restore with: git reset --hard $BACKUP_REF)"
+}
+
+# Use the Node version upstream pins in .nvmrc, installing it with asdf if needed, without
+# changing the global default
+use_upstream_node() {
+    [ -f .nvmrc ] || return 0
+    local node_version
+    node_version="$(tr -d ' \nv' <.nvmrc)"
+
+    if command -v asdf >/dev/null; then
+        if ! asdf list nodejs 2>/dev/null | grep -Eq "^[ *]*${node_version}\$"; then
+            step "Installing Node $node_version with asdf (upstream's .nvmrc)"
+            asdf install nodejs "$node_version"
+        fi
+        export ASDF_NODEJS_VERSION="$node_version"
+    fi
+
+    local current
+    current="$(node --version | tr -d v)"
+    if [ "$current" != "$node_version" ]; then
+        echo "  warning: upstream expects Node $node_version but $current is active" >&2
+    else
+        echo "  using Node $current"
+    fi
+}
+
+# Runs a package.json script of a workspace package directly with its binaries on PATH. This follows
+# whatever tools upstream uses (e.g. jest or vitest) and avoids pnpm's recursive dependency check.
+run_package_script() {
+    local package="$1" script="$2" command
+    command="$(node -p "require('./$package/package.json').scripts?.['$script'] ?? ''")"
+    [ -n "$command" ] || fail "$package/package.json has no \"$script\" script"
+    (cd "$package" && PATH="$PWD/node_modules/.bin:$PWD/../node_modules/.bin:$PATH" sh -c "$command")
+}
+
+install_and_build() {
+    use_upstream_node
+
+    step "Installing dependencies"
+    local pnpm_version
+    pnpm_version="$(node -p "
+        const p = require('./package.json');
+        const pm = p.devEngines?.packageManager ?? p.packageManager;
+        const v = typeof pm === 'string' ? pm.split('@')[1] : pm?.version;
+        (v || '').replace(/^\\^/, '').split('+')[0];
+    ")"
+    [ -n "$pnpm_version" ] || fail "Could not read the pnpm version from package.json"
+    # --frozen-lockfile installs exactly what upstream's CI installs and never rewrites the lockfile
+    CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack "pnpm@$pnpm_version" install --frozen-lockfile
+
+    if [ -x scripts/loc/loc-keys-match ] && command -v jq >/dev/null; then
+        scripts/loc/loc-keys-match || fail "Locale files have mismatched keys."
+    fi
+
+    if [ "$run_tests" = 1 ]; then
+        step "Running tests"
+        local package
+        for package in common extension client; do
+            echo "  $package"
+            run_package_script "$package" test
+        done
+    fi
+
+    step "Building the production Chrome extension"
+    run_package_script extension build
+}
+
+# Upstream changes between the previous and the current base, newest first, with release tags marked
+print_changelog() {
+    local from to count
+    from="$(git rev-parse -q --verify "$PREVIOUS_BASE_REF" || true)"
+    to="$(git rev-parse -q --verify "$BASE_REF" || true)"
+    if [ -z "$from" ] || [ -z "$to" ] || [ "$from" = "$to" ]; then
+        return 0
+    fi
+
+    count="$(git rev-list --count "$from..$to")"
+    step "Upstream changes in this update ($count commits, $(git rev-parse --short "$from")..$(git rev-parse --short "$to"))"
+    git log --no-merges --decorate-refs='refs/tags/v*' --format='  - %s%C(yellow)%d%C(reset)' "$from..$to"
+
+    local tags
+    tags="$(git tag -l 'v[0-9]*' --contains "$from" --merged "$to" --sort=v:refname | tr '\n' ' ')"
+    if [ -n "$tags" ]; then
+        echo "  Releases included: $tags"
+    fi
+}
+
+push_backup() {
+    step "Pushing $BRANCH to your fork"
+    if command -v gh >/dev/null; then
+        git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --force-with-lease "$FORK_URL" "$BRANCH"
+    else
+        git push --force-with-lease "$FORK_URL" "$BRANCH"
+    fi
+}
+
+case "$mode" in
+    changelog)
+        print_changelog
+        exit 0
+        ;;
+    update) update_branch ;;
+    continue)
+        rebase_in_progress || [ -n "$(git rev-parse -q --verify "$PENDING_BASE_REF" || true)" ] ||
+            fail "Nothing to continue."
+        finish_rebase
+        ;;
+    build) ;;
+esac
+
+[ "$(git rev-parse --abbrev-ref HEAD)" = "$BRANCH" ] || git checkout --quiet "$BRANCH"
+
+if [ "$build" = 0 ]; then
+    [ "$updated" = 0 ] || print_changelog
+    step "Branch updated ($(git log -1 --format=%h)); skipped install and build"
+    exit 0
+fi
+
+install_and_build
+
+if [ "$push" = 1 ]; then
+    push_backup
+fi
+
+[ "$updated" = 0 ] || print_changelog
+
+version="$(node -p "require('./extension/.output/chrome-mv3/manifest.json').version")"
+step "Done: asbplayer $version + Kiku grouping ($(git log -1 --format=%h))"
+echo "  Reload the extension in chrome://extensions to pick up the new build."
